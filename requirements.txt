@@ -1,0 +1,4 @@
+paho-mqtt
+influxdb-client
+supabase
+python-telegram-bot
