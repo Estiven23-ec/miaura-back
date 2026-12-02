@@ -34,7 +34,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 def start_http_server():
     port = int(os.environ.get("PORT", "10000"))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    print(f"Servidor HTTP de salud escuchando en puerto {port}")
+    print(f"Servidor HTTP escuchando en el puerto {port}")
     server.serve_forever()
 
 
