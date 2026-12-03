@@ -1,11 +1,27 @@
+import json
 import os
 import ssl
 import threading
+import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import paho.mqtt.client as mqtt
-from influxdb_client import InfluxDBClient
-from supabase import create_client
 
+import httpx
+import paho.mqtt.client as mqtt
+from influxdb_client import InfluxDBClient, Point
+from influxdb_client.client.write_api import SYNCHRONOUS
+from supabase import create_client
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+# --- Variables de entorno ---
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
@@ -19,7 +35,23 @@ MQTT_PORT = int(os.environ.get("MQTT_PORT", "8883"))
 MQTT_USER = os.environ.get("MQTT_USER", "admin_miaura")
 MQTT_PASS = os.environ["MQTT_PASS"]
 
+TZ_EC = timezone(timedelta(hours=-5))  # Hora de Ecuador (UTC-5)
+COOLDOWN_ALERTA_SEG = 6 * 3600         # 6 horas entre alertas repetidas
+DIAS_CALIBRACION = 7
 
+# --- Clientes de Bases de Datos ---
+supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+influx = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG)
+write_api = influx.write_api(write_options=SYNCHRONOUS)
+query_api = influx.query_api()
+
+# --- Estado en memoria ---
+estado_usuario = {}      # {chat_id: {"accion": "..."}}
+ultimas_alertas = {}     # {(gw_id, clave): timestamp}
+resumen_enviado_dia = {} # {gw_id: "YYYY-MM-DD"}
+
+
+# --- 1. Servidor HTTP para Render ---
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -38,9 +70,78 @@ def start_http_server():
     server.serve_forever()
 
 
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-influx = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG)
+# --- Utilidades de Telegram, Anti-spam y Supabase ---
+def enviar_alerta_telegram(chat_id: int, texto: str, clave_antispam=None):
+    ahora = time.time()
+    if clave_antispam:
+        ultimo = ultimas_alertas.get(clave_antispam, 0)
+        if ahora - ultimo < COOLDOWN_ALERTA_SEG:
+            return
+        ultimas_alertas[clave_antispam] = ahora
 
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    try:
+        httpx.post(url, json={"chat_id": chat_id, "text": texto}, timeout=10)
+    except Exception as e:
+        print("Error enviando alerta a Telegram:", e)
+
+
+def obtener_chat_id(gw_id: str):
+    res = supabase.table("gateways_usuarios").select("chat_id").eq("gw_id", gw_id).execute()
+    if res.data and res.data[0]["chat_id"]:
+        return res.data[0]["chat_id"]
+    return None
+
+
+def obtener_mascota_activa(tag_id: str):
+    if not tag_id or tag_id == "desconocido":
+        return None
+    res = (
+        supabase.table("mascotas_tags")
+        .select("mascota_id, nombre_gato, gw_id, creado_en")
+        .eq("tag_id", tag_id)
+        .eq("estado", "activo")
+        .execute()
+    )
+    return res.data[0] if res.data else None
+
+
+def consultar_resumen_24h(gw_id: str, mascota_id=None):
+    filtro_mascota = f'|> filter(fn: (r) => r.mascota_id == "{mascota_id}")' if mascota_id else ""
+
+    q_zonas = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -24h)
+      |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r._field == "visita")
+      {filtro_mascota}
+      |> group(columns: ["tipo_zona"])
+      |> sum()
+    '''
+    q_act = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -24h)
+      |> filter(fn: (r) => r._measurement == "actividad_collar" and r.gw_id == "{gw_id}" and r._field == "actividad_rms")
+      {filtro_mascota}
+      |> mean()
+    '''
+
+    zonas = {"arenero": 0, "comedero": 0, "bebedero": 0}
+    act_media = None
+    try:
+        for table in query_api.query(q_zonas, org=INFLUX_ORG):
+            for r in table.records:
+                z = r.values.get("tipo_zona")
+                if z in zonas:
+                    zonas[z] = int(r.get_value() or 0)
+        for table in query_api.query(q_act, org=INFLUX_ORG):
+            for r in table.records:
+                act_media = float(r.get_value())
+    except Exception as e:
+        print("Error consultando InfluxDB:", e)
+    return zonas, act_media
+
+
+# --- 2. Cliente MQTT (EMQX Cloud -> InfluxDB + Alertas inmediatas) ---
 mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 mqtt_client.username_pw_set(MQTT_USER, MQTT_PASS)
 mqtt_client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
@@ -48,12 +149,357 @@ mqtt_client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
 
 def on_connect(client, userdata, flags, reason_code, properties):
     print("Conectado a EMQX Cloud con código:", reason_code)
+    client.subscribe("miaura/#")
+
+
+def on_message(client, userdata, msg):
+    topic = msg.topic
+    try:
+        payload = json.loads(msg.payload.decode("utf-8"))
+        partes = topic.split("/")
+        if len(partes) < 3:
+            return
+
+        gw_id = partes[1]
+        tipo = partes[2]
+
+        # Estado del gateway (LWT / desconexión)
+        if tipo == "status":
+            if payload.get("online") is False:
+                chat_id = obtener_chat_id(gw_id)
+                if chat_id:
+                    enviar_alerta_telegram(
+                        chat_id,
+                        f"⚠️ Tu gateway {gw_id} se ha desconectado. Revisa la energía o el Wi-Fi.",
+                        clave_antispam=(gw_id, "offline"),
+                    )
+            return
+
+        if len(partes) < 4:
+            return
+        disp_id = partes[3]
+
+        if tipo == "collar":
+            mascota = obtener_mascota_activa(disp_id)
+            m_id = str(mascota["mascota_id"]) if mascota else "sin_asignar"
+
+            punto = (
+                Point("actividad_collar")
+                .tag("gw_id", gw_id)
+                .tag("tag_id", disp_id)
+                .tag("mascota_id", m_id)
+                .field("actividad_rms", float(payload.get("actividad_rms", 0.0)))
+                .field("pico_g", float(payload.get("pico_g", 0.0)))
+                .field("bateria_v", float(payload.get("bateria_v", 0.0)))
+                .field("rssi", int(payload.get("rssi", 0)))
+            )
+            write_api.write(bucket=INFLUX_BUCKET, org=INFLUX_ORG, record=punto)
+
+            bateria = float(payload.get("bateria_v", 4.2))
+            if 0 < bateria < 3.4:
+                chat_id = obtener_chat_id(gw_id)
+                if chat_id:
+                    nombre = mascota["nombre_gato"] if mascota else disp_id
+                    enviar_alerta_telegram(
+                        chat_id,
+                        f"🔋 Batería baja en el collar de {nombre} ({disp_id}): {bateria:.2f} V.",
+                        clave_antispam=(gw_id, f"bat_{disp_id}"),
+                    )
+
+        elif tipo == "nodo":
+            tag_id = str(payload.get("tag_id", "desconocido"))
+            tipo_zona = str(payload.get("tipo_zona", "general"))
+            mascota = obtener_mascota_activa(tag_id)
+            m_id = str(mascota["mascota_id"]) if mascota else "sin_asignar"
+
+            punto = (
+                Point("eventos_zona")
+                .tag("gw_id", gw_id)
+                .tag("nodo_id", disp_id)
+                .tag("tipo_zona", tipo_zona)
+                .tag("tag_id", tag_id)
+                .tag("mascota_id", m_id)
+                .field("duracion_seg", int(payload.get("duracion_seg", 0)))
+                .field("visita", int(payload.get("visita", 1)))
+            )
+            write_api.write(bucket=INFLUX_BUCKET, org=INFLUX_ORG, record=punto)
+
+    except Exception as e:
+        print(f"Error procesando mensaje en {topic}:", e)
 
 
 mqtt_client.on_connect = on_connect
+mqtt_client.on_message = on_message
 
+
+# --- 3. Hilo periódico: Alertas de salud y Resumen diario (8:00 PM) ---
+def monitor_salud_y_resumen():
+    while True:
+        try:
+            ahora_ec = datetime.now(TZ_EC)
+            hoy_str = ahora_ec.strftime("%Y-%m-%d")
+
+            gws = supabase.table("gateways_usuarios").select("gw_id, chat_id").not_.is_("chat_id", "null").execute()
+            for gw in (gws.data or []):
+                gw_id = gw["gw_id"]
+                chat_id = gw["chat_id"]
+
+                mascotas = (
+                    supabase.table("mascotas_tags")
+                    .select("mascota_id, nombre_gato, creado_en")
+                    .eq("gw_id", gw_id)
+                    .eq("estado", "activo")
+                    .execute()
+                ).data or []
+
+                # 1) Reglas de salud (solo si pasaron los 7 días de calibración)
+                for m in mascotas:
+                    creado = datetime.fromisoformat(m["creado_en"].replace("Z", "+00:00"))
+                    dias_activo = (datetime.now(timezone.utc) - creado).days
+                    if dias_activo < DIAS_CALIBRACION:
+                        continue
+
+                    zonas, _ = consultar_resumen_24h(gw_id, m["mascota_id"])
+                    if zonas["arenero"] >= 7:
+                        enviar_alerta_telegram(
+                            chat_id,
+                            f"🚨 Alerta de salud ({m['nombre_gato']}): registró {zonas['arenero']} visitas al arenero en las últimas 24 h. Conviene observar si presenta molestias urinarias.",
+                            clave_antispam=(gw_id, f"arenero_alto_{m['mascota_id']}"),
+                        )
+
+                # 2) Resumen diario a las 20:00 hora Ecuador
+                if ahora_ec.hour == 20 and resumen_enviado_dia.get(gw_id) != hoy_str:
+                    zonas_gw, act_gw = consultar_resumen_24h(gw_id)
+                    act_txt = f"{act_gw:.2f} RMS" if act_gw is not None else "sin datos aún"
+                    texto = (
+                        f"🌙 Resumen diario MiauRA ({gw_id}):\n"
+                        f"• Arenero: {zonas_gw['arenero']} visitas\n"
+                        f"• Comedero: {zonas_gw['comedero']} visitas\n"
+                        f"• Bebedero: {zonas_gw['bebedero']} visitas\n"
+                        f"• Actividad media: {act_txt}"
+                    )
+                    enviar_alerta_telegram(chat_id, texto)
+                    resumen_enviado_dia[gw_id] = hoy_str
+
+        except Exception as e:
+            print("Error en monitor periódico:", e)
+
+        time.sleep(1800)  # Revisa cada 30 minutos
+
+
+# --- 4. Menú interactivo de Telegram (Botones) ---
+def teclado_principal():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📡 Vincular Gateway", callback_data="menu_vincular")],
+        [InlineKeyboardButton("🐱 Registrar Gato", callback_data="menu_registrar")],
+        [
+            InlineKeyboardButton("📋 Mis Gatos", callback_data="menu_mis_gatos"),
+            InlineKeyboardButton("📊 Estado de Hoy", callback_data="menu_estado"),
+        ],
+        [InlineKeyboardButton("🔄 Liberar / Reutilizar Collar", callback_data="menu_liberar")],
+    ])
+
+
+def vincular_gateway_logica(chat_id: int, gw_id: str, pin: str):
+    res = supabase.table("gateways_usuarios").select("*").eq("gw_id", gw_id).execute()
+    if not res.data:
+        return "❌ Ese Gateway no existe. Revisa la etiqueta de tu equipo."
+    gw = res.data[0]
+    if gw["chat_id"] is not None and gw["chat_id"] != chat_id:
+        return "⛔ Este Gateway ya está vinculado a otra cuenta."
+    if str(gw.get("pin_seguridad", "")) != pin:
+        return "🔑 PIN incorrecto. Verifica el código impreso en tu caja."
+    supabase.table("gateways_usuarios").update({"chat_id": chat_id}).eq("gw_id", gw_id).execute()
+    return f"✅ ¡Listo! Gateway {gw_id} vinculado a tu cuenta."
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    estado_usuario.pop(chat_id, None)
+
+    # Activación directa por QR: https://t.me/TuBot?start=GW_01-4829
+    if context.args and "-" in context.args[0]:
+        gw_id, pin = context.args[0].split("-", 1)
+        resp = vincular_gateway_logica(chat_id, gw_id.strip(), pin.strip())
+        await update.message.reply_text(resp, reply_markup=teclado_principal())
+        return
+
+    await update.message.reply_text(
+        "🐾 ¡Bienvenido a MiauRA!\nElige una opción del menú:",
+        reply_markup=teclado_principal(),
+    )
+
+
+async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chat_id = query.message.chat_id
+    data = query.data
+
+    if data == "menu_vincular":
+        estado_usuario[chat_id] = {"accion": "vincular"}
+        await query.message.reply_text("Envíame el ID y el PIN de tu gateway separados por espacio.\nEjemplo: `GW_01 4829`", parse_mode="Markdown")
+
+    elif data == "menu_registrar":
+        gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+        if not gws.data:
+            await query.message.reply_text("Primero debes vincular un gateway.", reply_markup=teclado_principal())
+            return
+        gw_id = gws.data[0]["gw_id"]
+        estado_usuario[chat_id] = {"accion": "registrar_gato", "gw_id": gw_id}
+        await query.message.reply_text(
+            f"Usando tu gateway `{gw_id}`, envíame el ID del collar y el nombre de tu gato.\nEjemplo: `TAG_01 Luna`",
+            parse_mode="Markdown",
+        )
+
+    elif data == "menu_mis_gatos":
+        gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+        if not gws.data:
+            await query.message.reply_text("No tienes gateways vinculados.", reply_markup=teclado_principal())
+            return
+        gw_ids = [g["gw_id"] for g in gws.data]
+        mascotas = (
+            supabase.table("mascotas_tags")
+            .select("*")
+            .in_("gw_id", gw_ids)
+            .eq("estado", "activo")
+            .execute()
+        )
+        lineas = [f"📡 Gateways: {', '.join(gw_ids)}"]
+        if mascotas.data:
+            lineas.append("\n🐱 Mascotas activas:")
+            for m in mascotas.data:
+                creado = datetime.fromisoformat(m["creado_en"].replace("Z", "+00:00"))
+                dias = (datetime.now(timezone.utc) - creado).days
+                nota = f"(calibrando: día {dias + 1}/{DIAS_CALIBRACION})" if dias < DIAS_CALIBRACION else "(monitoreo activo)"
+                lineas.append(f"• {m['nombre_gato']} — `{m['tag_id']}` {nota}")
+        else:
+            lineas.append("\nNo tienes mascotas registradas todavía.")
+        await query.message.reply_text("\n".join(lineas), parse_mode="Markdown", reply_markup=teclado_principal())
+
+    elif data == "menu_estado":
+        gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+        if not gws.data:
+            await query.message.reply_text("Primero vincula un gateway.", reply_markup=teclado_principal())
+            return
+        gw_id = gws.data[0]["gw_id"]
+        zonas, act = consultar_resumen_24h(gw_id)
+        act_txt = f"{act:.2f} RMS" if act is not None else "sin datos aún"
+        await query.message.reply_text(
+            f"📊 Últimas 24 h ({gw_id}):\n"
+            f"• Arenero: {zonas['arenero']} visitas\n"
+            f"• Comedero: {zonas['comedero']} visitas\n"
+            f"• Bebedero: {zonas['bebedero']} visitas\n"
+            f"• Actividad media: {act_txt}",
+            reply_markup=teclado_principal(),
+        )
+
+    elif data == "menu_liberar":
+        gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+        if not gws.data:
+            await query.message.reply_text("No tienes gateways vinculados.", reply_markup=teclado_principal())
+            return
+        gw_ids = [g["gw_id"] for g in gws.data]
+        mascotas = (
+            supabase.table("mascotas_tags")
+            .select("mascota_id, nombre_gato, tag_id")
+            .in_("gw_id", gw_ids)
+            .eq("estado", "activo")
+            .execute()
+        )
+        if not mascotas.data:
+            await query.message.reply_text("No tienes collares activos para liberar.", reply_markup=teclado_principal())
+            return
+        botones = [
+            [InlineKeyboardButton(f"Archivar a {m['nombre_gato']} ({m['tag_id']})", callback_data=f"confirmar_liberar:{m['mascota_id']}")]
+            for m in mascotas.data
+        ]
+        botones.append([InlineKeyboardButton("❌ Cancelar", callback_data="cancelar")])
+        await query.message.reply_text(
+            "Selecciona el collar que deseas liberar.\n"
+            "El historial anterior quedará archivado y el collar quedará listo para una nueva mascota desde cero:",
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
+
+    elif data.startswith("confirmar_liberar:"):
+        m_id = int(data.split(":")[1])
+        botones = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Sí, archivar y liberar collar", callback_data=f"ejecutar_liberar:{m_id}")],
+            [InlineKeyboardButton("❌ Cancelar", callback_data="cancelar")],
+        ])
+        await query.message.reply_text("¿Confirmas que deseas archivar esta mascota y dejar su collar libre?", reply_markup=botones)
+
+    elif data.startswith("ejecutar_liberar:"):
+        m_id = int(data.split(":")[1])
+        supabase.table("mascotas_tags").update({"estado": "archivado", "tag_id": None}).eq("mascota_id", m_id).execute()
+        await query.message.reply_text(
+            "🕊️ Registro archivado correctamente. El collar ya está libre para registrarse con una nueva mascota.",
+            reply_markup=teclado_principal(),
+        )
+
+    elif data == "cancelar":
+        estado_usuario.pop(chat_id, None)
+        await query.message.reply_text("Acción cancelada.", reply_markup=teclado_principal())
+
+
+async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if chat_id not in estado_usuario:
+        await update.message.reply_text("Usa los botones del menú para navegar:", reply_markup=teclado_principal())
+        return
+
+    flujo = estado_usuario.pop(chat_id)
+    texto = update.message.text.strip()
+    partes = texto.split()
+
+    if flujo["accion"] == "vincular":
+        if len(partes) < 2:
+            await update.message.reply_text("Formato incorrecto. Envía ID y PIN, por ejemplo: GW_01 4829", reply_markup=teclado_principal())
+            return
+        resp = vincular_gateway_logica(chat_id, partes[0], partes[1])
+        await update.message.reply_text(resp, reply_markup=teclado_principal())
+
+    elif flujo["accion"] == "registrar_gato":
+        if len(partes) < 2:
+            await update.message.reply_text("Formato incorrecto. Envía ID del collar y nombre, por ejemplo: TAG_01 Luna", reply_markup=teclado_principal())
+            return
+        tag_id = partes[0]
+        nombre = " ".join(partes[1:])
+        gw_id = flujo["gw_id"]
+
+        existente = obtener_mascota_activa(tag_id)
+        if existente:
+            await update.message.reply_text(
+                f"⛔ El collar `{tag_id}` ya está en uso por {existente['nombre_gato']}. Libéralo primero si deseas reutilizarlo.",
+                parse_mode="Markdown",
+                reply_markup=teclado_principal(),
+            )
+            return
+
+        supabase.table("mascotas_tags").insert(
+            {"tag_id": tag_id, "nombre_gato": nombre, "gw_id": gw_id, "estado": "activo"}
+        ).execute()
+        await update.message.reply_text(
+            f"🐱 ¡Listo! {nombre} quedó registrado con el collar `{tag_id}`.\n"
+            f"Durante los primeros {DIAS_CALIBRACION} días MiauRA aprenderá su rutina base.",
+            parse_mode="Markdown",
+            reply_markup=teclado_principal(),
+        )
+
+
+# --- Arranque principal ---
 if __name__ == "__main__":
-    print("Iniciando servicios base de MiauRA...")
+    print("Iniciando backend comercial de MiauRA...")
     threading.Thread(target=start_http_server, daemon=True).start()
+    threading.Thread(target=monitor_salud_y_resumen, daemon=True).start()
+
     mqtt_client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
-    mqtt_client.loop_forever()
+    mqtt_client.loop_start()
+
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CallbackQueryHandler(manejar_botones))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, manejar_texto))
+
+    print("Bot de Telegram con botones iniciado...")
+    app.run_polling()
