@@ -12,6 +12,7 @@ from influxdb_client import InfluxDBClient, Point
 from influxdb_client.client.write_api import SYNCHRONOUS
 from supabase import create_client
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -46,9 +47,10 @@ write_api = influx.write_api(write_options=SYNCHRONOUS)
 query_api = influx.query_api()
 
 # --- Estado en memoria ---
-estado_usuario = {}      # {chat_id: {"accion": "..."}}
-ultimas_alertas = {}     # {(gw_id, clave): timestamp}
-resumen_enviado_dia = {} # {gw_id: "YYYY-MM-DD"}
+estado_usuario = {}       # {chat_id: {"accion": "..."}}
+ultimas_alertas = {}      # {(gw_id, clave): timestamp}
+resumen_enviado_dia = {}  # {gw_id: "YYYY-MM-DD"}
+estado_gateways = {}      # {gw_id: {"online": bool, "ultimo_ts": float}}
 
 
 # --- 1. Servidor HTTP para Render ---
@@ -70,8 +72,56 @@ def start_http_server():
     server.serve_forever()
 
 
-# --- Utilidades de Telegram, Anti-spam y Supabase ---
-def enviar_alerta_telegram(chat_id: int, texto: str, clave_antispam=None):
+# --- Utilidades de formato y Telegram ---
+def esc_md(texto: str) -> str:
+    for ch in ("_", "*", "`", "["):
+        texto = texto.replace(ch, f"\\{ch}")
+    return texto
+
+
+def porcentaje_bateria(voltaje: float) -> int:
+    # Estimación lineal para LiPo 1S (3.30 V = 0%, 4.20 V = 100%)
+    pct = int(round((voltaje - 3.30) / (4.20 - 3.30) * 100))
+    return max(0, min(100, pct))
+
+
+def etiqueta_actividad(rms):
+    if rms is None:
+        return "Sin datos"
+    if rms < 0.15:
+        return "😴 Reposo"
+    if rms < 0.60:
+        return "🐾 Tranquilo"
+    if rms < 1.50:
+        return "🟢 Normal"
+    return "⚡ Muy activo"
+
+
+def formatear_hace(ts_utc: datetime | float | None) -> str:
+    if ts_utc is None:
+        return "sin lecturas"
+    ahora = time.time()
+    ts_seg = ts_utc.timestamp() if isinstance(ts_utc, datetime) else float(ts_utc)
+    diff = max(0, int(ahora - ts_seg))
+    if diff < 60:
+        return f"hace {diff} s"
+    if diff < 3600:
+        return f"hace {diff // 60} min"
+    if diff < 86400:
+        return f"hace {diff // 3600} h"
+    return f"hace {diff // 86400} d"
+
+
+def texto_estado_gateway(gw_id: str) -> str:
+    info = estado_gateways.get(gw_id)
+    if not info:
+        return "⚪ Sin señal aún"
+    if not info["online"]:
+        return f"🔴 Offline ({formatear_hace(info['ultimo_ts'])})"
+    return f"🟢 Online · 🕒 {formatear_hace(info['ultimo_ts'])}"
+
+
+def enviar_alerta_telegram(chat_id: int, texto: str, clave_antispam=None, parse_mode=None):
     ahora = time.time()
     if clave_antispam:
         ultimo = ultimas_alertas.get(clave_antispam, 0)
@@ -80,10 +130,22 @@ def enviar_alerta_telegram(chat_id: int, texto: str, clave_antispam=None):
         ultimas_alertas[clave_antispam] = ahora
 
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    body = {"chat_id": chat_id, "text": texto}
+    if parse_mode:
+        body["parse_mode"] = parse_mode
     try:
-        httpx.post(url, json={"chat_id": chat_id, "text": texto}, timeout=10)
+        httpx.post(url, json=body, timeout=10)
     except Exception as e:
         print("Error enviando alerta a Telegram:", e)
+
+
+async def editar_o_enviar(query, texto: str, reply_markup=None, parse_mode="Markdown"):
+    try:
+        await query.edit_message_text(texto, parse_mode=parse_mode, reply_markup=reply_markup)
+    except BadRequest as e:
+        if "Message is not modified" in str(e):
+            return
+        await query.message.reply_text(texto, parse_mode=parse_mode, reply_markup=reply_markup)
 
 
 def obtener_chat_id(gw_id: str):
@@ -124,21 +186,119 @@ def consultar_resumen_24h(gw_id: str, mascota_id=None):
       {filtro_mascota}
       |> mean()
     '''
+    q_pico = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -24h)
+      |> filter(fn: (r) => r._measurement == "actividad_collar" and r.gw_id == "{gw_id}" and r._field == "pico_g")
+      {filtro_mascota}
+      |> max()
+    '''
+    q_ultimo = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -24h)
+      |> filter(fn: (r) => r._measurement == "actividad_collar" and r.gw_id == "{gw_id}")
+      {filtro_mascota}
+      |> last()
+    '''
 
     zonas = {"arenero": 0, "comedero": 0, "bebedero": 0}
     act_media = None
+    pico_max = None
+    ultimo = {"bateria_v": None, "rssi": None, "actividad_rms": None, "pico_g": None, "hora": None}
+
     try:
         for table in query_api.query(q_zonas, org=INFLUX_ORG):
             for r in table.records:
                 z = r.values.get("tipo_zona")
                 if z in zonas:
                     zonas[z] = int(r.get_value() or 0)
+
         for table in query_api.query(q_act, org=INFLUX_ORG):
             for r in table.records:
                 act_media = float(r.get_value())
+
+        for table in query_api.query(q_pico, org=INFLUX_ORG):
+            for r in table.records:
+                pico_max = float(r.get_value())
+
+        for table in query_api.query(q_ultimo, org=INFLUX_ORG):
+            for r in table.records:
+                campo = r.get_field()
+                if campo in ultimo:
+                    ultimo[campo] = r.get_value()
+                if r.get_time() and (ultimo["hora"] is None or r.get_time() > ultimo["hora"]):
+                    ultimo["hora"] = r.get_time()
     except Exception as e:
         print("Error consultando InfluxDB:", e)
-    return zonas, act_media
+
+    return zonas, act_media, pico_max, ultimo
+
+
+def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 h)*") -> str:
+    mascotas = (
+        supabase.table("mascotas_tags")
+        .select("mascota_id, nombre_gato, tag_id, creado_en")
+        .eq("gw_id", gw_id)
+        .eq("estado", "activo")
+        .execute()
+    ).data or []
+
+    hora_ec = datetime.now(TZ_EC).strftime("%H:%M")
+    lineas = [
+        f"{titulo}",
+        f"📡 Gateway `{gw_id}`: {texto_estado_gateway(gw_id)}",
+        f"🕒 Actualizado: `{hora_ec}`",
+    ]
+
+    if mascotas:
+        for m in mascotas:
+            zonas, act_media, pico_max, ultimo = consultar_resumen_24h(gw_id, m["mascota_id"])
+            nombre = esc_md(m["nombre_gato"])
+            tag = m["tag_id"]
+            creado = datetime.fromisoformat(m["creado_en"].replace("Z", "+00:00"))
+            dias = (datetime.now(timezone.utc) - creado).days
+            fase = f"⏳ Calibrando ({dias + 1}/{DIAS_CALIBRACION} d)" if dias < DIAS_CALIBRACION else "🛡️ Monitoreo activo"
+
+            lineas.append(f"\n🐱 *{nombre}* (`{tag}`) · {fase}")
+
+            if ultimo["bateria_v"] is not None:
+                bat_v = float(ultimo["bateria_v"])
+                bat_pct = porcentaje_bateria(bat_v)
+                rssi_txt = f"{int(ultimo['rssi'])} dBm" if ultimo["rssi"] is not None else "N/D"
+                lineas.append(f"• Batería: 🔋 `{bat_v:.2f} V` ({bat_pct}%) · Señal: `{rssi_txt}`")
+                lineas.append(f"• Último paquete: 🕒 {formatear_hace(ultimo['hora'])}")
+            else:
+                lineas.append("• Collar: ⚪ Sin lecturas en las últimas 24 h")
+
+            if act_media is not None:
+                pico_txt = f" · Pico máx `{pico_max:.2f} g`" if pico_max is not None else ""
+                lineas.append(f"• Actividad: `{act_media:.2f} RMS` ({etiqueta_actividad(act_media)}{pico_txt})")
+            else:
+                lineas.append("• Actividad: sin datos aún")
+
+            lineas.append(
+                f"• Zonas: 🪣 Arenero `{zonas['arenero']}` · "
+                f"🍽️ Comedero `{zonas['comedero']}` · "
+                f"💧 Bebedero `{zonas['bebedero']}`"
+            )
+    else:
+        zonas, act_media, pico_max, ultimo = consultar_resumen_24h(gw_id)
+        lineas.append("\n_No tienes gatos registrados todavía (usa «Registrar Gato»)._")
+        if ultimo["bateria_v"] is not None:
+            bat_v = float(ultimo["bateria_v"])
+            lineas.append(
+                f"• Última batería recibida: 🔋 `{bat_v:.2f} V` ({porcentaje_bateria(bat_v)}%) · "
+                f"{formatear_hace(ultimo['hora'])}"
+            )
+        act_txt = f"`{act_media:.2f} RMS` ({etiqueta_actividad(act_media)})" if act_media is not None else "sin datos aún"
+        lineas.append(f"• Actividad general: {act_txt}")
+        lineas.append(
+            f"• Zonas: 🪣 Arenero `{zonas['arenero']}` · "
+            f"🍽️ Comedero `{zonas['comedero']}` · "
+            f"💧 Bebedero `{zonas['bebedero']}`"
+        )
+
+    return "\n".join(lineas)
 
 
 # --- 2. Cliente MQTT (EMQX Cloud -> InfluxDB + Alertas inmediatas) ---
@@ -163,9 +323,14 @@ def on_message(client, userdata, msg):
         gw_id = partes[1]
         tipo = partes[2]
 
-        # Estado del gateway (LWT / desconexión)
-        if tipo == "status":
-            if payload.get("online") is False:
+        # Estado del gateway (soporta miaura/GW_01/estado y miaura/GW_01/status)
+        if tipo in ("estado", "status"):
+            es_offline = (
+                payload.get("estado") == "offline"
+                or payload.get("online") is False
+            )
+            estado_gateways[gw_id] = {"online": not es_offline, "ultimo_ts": time.time()}
+            if es_offline:
                 chat_id = obtener_chat_id(gw_id)
                 if chat_id:
                     enviar_alerta_telegram(
@@ -174,6 +339,9 @@ def on_message(client, userdata, msg):
                         clave_antispam=(gw_id, "offline"),
                     )
             return
+
+        # Cualquier paquete de collar o nodo confirma que el Gateway está vivo
+        estado_gateways[gw_id] = {"online": True, "ultimo_ts": time.time()}
 
         if len(partes) < 4:
             return
@@ -202,7 +370,7 @@ def on_message(client, userdata, msg):
                     nombre = mascota["nombre_gato"] if mascota else disp_id
                     enviar_alerta_telegram(
                         chat_id,
-                        f"🔋 Batería baja en el collar de {nombre} ({disp_id}): {bateria:.2f} V.",
+                        f"🔋 Batería baja en el collar de {nombre} ({disp_id}): {bateria:.2f} V ({porcentaje_bateria(bateria)}%).",
                         clave_antispam=(gw_id, f"bat_{disp_id}"),
                     )
 
@@ -259,7 +427,7 @@ def monitor_salud_y_resumen():
                     if dias_activo < DIAS_CALIBRACION:
                         continue
 
-                    zonas, _ = consultar_resumen_24h(gw_id, m["mascota_id"])
+                    zonas, _, _, _ = consultar_resumen_24h(gw_id, m["mascota_id"])
                     if zonas["arenero"] >= 7:
                         enviar_alerta_telegram(
                             chat_id,
@@ -269,16 +437,8 @@ def monitor_salud_y_resumen():
 
                 # 2) Resumen diario a las 20:00 hora Ecuador
                 if ahora_ec.hour == 20 and resumen_enviado_dia.get(gw_id) != hoy_str:
-                    zonas_gw, act_gw = consultar_resumen_24h(gw_id)
-                    act_txt = f"{act_gw:.2f} RMS" if act_gw is not None else "sin datos aún"
-                    texto = (
-                        f"🌙 Resumen diario MiauRA ({gw_id}):\n"
-                        f"• Arenero: {zonas_gw['arenero']} visitas\n"
-                        f"• Comedero: {zonas_gw['comedero']} visitas\n"
-                        f"• Bebedero: {zonas_gw['bebedero']} visitas\n"
-                        f"• Actividad media: {act_txt}"
-                    )
-                    enviar_alerta_telegram(chat_id, texto)
+                    texto = construir_reporte_estado(gw_id, titulo="🌙 *Resumen diario MiauRA*")
+                    enviar_alerta_telegram(chat_id, texto, parse_mode="Markdown")
                     resumen_enviado_dia[gw_id] = hoy_str
 
         except Exception as e:
@@ -290,13 +450,30 @@ def monitor_salud_y_resumen():
 # --- 4. Menú interactivo de Telegram (Botones) ---
 def teclado_principal():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📡 Vincular Gateway", callback_data="menu_vincular")],
-        [InlineKeyboardButton("🐱 Registrar Gato", callback_data="menu_registrar")],
         [
-            InlineKeyboardButton("📋 Mis Gatos", callback_data="menu_mis_gatos"),
             InlineKeyboardButton("📊 Estado de Hoy", callback_data="menu_estado"),
+            InlineKeyboardButton("📋 Mis Gatos", callback_data="menu_mis_gatos"),
+        ],
+        [
+            InlineKeyboardButton("🐱 Registrar Gato", callback_data="menu_registrar"),
+            InlineKeyboardButton("📡 Vincular Gateway", callback_data="menu_vincular"),
         ],
         [InlineKeyboardButton("🔄 Liberar / Reutilizar Collar", callback_data="menu_liberar")],
+    ])
+
+
+def teclado_estado():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔄 Actualizar", callback_data="menu_estado"),
+            InlineKeyboardButton("⬅️ Menú", callback_data="volver_menu"),
+        ]
+    ])
+
+
+def teclado_volver():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬅️ Volver al menú", callback_data="volver_menu")]
     ])
 
 
@@ -310,7 +487,7 @@ def vincular_gateway_logica(chat_id: int, gw_id: str, pin: str):
     if str(gw.get("pin_seguridad", "")) != pin:
         return "🔑 PIN incorrecto. Verifica el código impreso en tu caja."
     supabase.table("gateways_usuarios").update({"chat_id": chat_id}).eq("gw_id", gw_id).execute()
-    return f"✅ ¡Listo! Gateway {gw_id} vinculado a tu cuenta."
+    return f"✅ ¡Listo! Gateway `{gw_id}` vinculado a tu cuenta."
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -321,11 +498,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args and "-" in context.args[0]:
         gw_id, pin = context.args[0].split("-", 1)
         resp = vincular_gateway_logica(chat_id, gw_id.strip(), pin.strip())
-        await update.message.reply_text(resp, reply_markup=teclado_principal())
+        await update.message.reply_text(resp, parse_mode="Markdown", reply_markup=teclado_principal())
         return
 
     await update.message.reply_text(
-        "🐾 ¡Bienvenido a MiauRA!\nElige una opción del menú:",
+        "🐾 *Monitor MiauRA*\nElige una opción del menú:",
+        parse_mode="Markdown",
         reply_markup=teclado_principal(),
     )
 
@@ -336,26 +514,35 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = query.message.chat_id
     data = query.data
 
-    if data == "menu_vincular":
+    if data == "volver_menu":
+        estado_usuario.pop(chat_id, None)
+        await editar_o_enviar(query, "🐾 *Monitor MiauRA*\nElige una opción del menú:", reply_markup=teclado_principal())
+
+    elif data == "menu_vincular":
         estado_usuario[chat_id] = {"accion": "vincular"}
-        await query.message.reply_text("Envíame el ID y el PIN de tu gateway separados por espacio.\nEjemplo: `GW_01 4829`", parse_mode="Markdown")
+        await editar_o_enviar(
+            query,
+            "📡 Envíame el ID y el PIN de tu gateway separados por espacio.\nEjemplo: `GW_01 4829`",
+            reply_markup=teclado_volver(),
+        )
 
     elif data == "menu_registrar":
         gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
         if not gws.data:
-            await query.message.reply_text("Primero debes vincular un gateway.", reply_markup=teclado_principal())
+            await editar_o_enviar(query, "Primero debes vincular un gateway.", reply_markup=teclado_principal())
             return
         gw_id = gws.data[0]["gw_id"]
         estado_usuario[chat_id] = {"accion": "registrar_gato", "gw_id": gw_id}
-        await query.message.reply_text(
-            f"Usando tu gateway `{gw_id}`, envíame el ID del collar y el nombre de tu gato.\nEjemplo: `TAG_01 Luna`",
-            parse_mode="Markdown",
+        await editar_o_enviar(
+            query,
+            f"🐱 Usando tu gateway `{gw_id}`, envíame el ID del collar y el nombre de tu gato.\nEjemplo: `TAG_01 Luna`",
+            reply_markup=teclado_volver(),
         )
 
     elif data == "menu_mis_gatos":
         gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
         if not gws.data:
-            await query.message.reply_text("No tienes gateways vinculados.", reply_markup=teclado_principal())
+            await editar_o_enviar(query, "No tienes gateways vinculados.", reply_markup=teclado_principal())
             return
         gw_ids = [g["gw_id"] for g in gws.data]
         mascotas = (
@@ -365,39 +552,34 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
             .eq("estado", "activo")
             .execute()
         )
-        lineas = [f"📡 Gateways: {', '.join(gw_ids)}"]
+        lineas = ["📋 *Mis Gateways y Gatos*"]
+        for gid in gw_ids:
+            lineas.append(f"📡 `{gid}`: {texto_estado_gateway(gid)}")
+
         if mascotas.data:
-            lineas.append("\n🐱 Mascotas activas:")
+            lineas.append("\n🐱 *Mascotas activas:*")
             for m in mascotas.data:
                 creado = datetime.fromisoformat(m["creado_en"].replace("Z", "+00:00"))
                 dias = (datetime.now(timezone.utc) - creado).days
                 nota = f"(calibrando: día {dias + 1}/{DIAS_CALIBRACION})" if dias < DIAS_CALIBRACION else "(monitoreo activo)"
-                lineas.append(f"• {m['nombre_gato']} — `{m['tag_id']}` {nota}")
+                lineas.append(f"• *{esc_md(m['nombre_gato'])}* — `{m['tag_id']}` {nota}")
         else:
             lineas.append("\nNo tienes mascotas registradas todavía.")
-        await query.message.reply_text("\n".join(lineas), parse_mode="Markdown", reply_markup=teclado_principal())
+        await editar_o_enviar(query, "\n".join(lineas), reply_markup=teclado_volver())
 
     elif data == "menu_estado":
         gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
         if not gws.data:
-            await query.message.reply_text("Primero vincula un gateway.", reply_markup=teclado_principal())
+            await editar_o_enviar(query, "Primero vincula un gateway.", reply_markup=teclado_principal())
             return
         gw_id = gws.data[0]["gw_id"]
-        zonas, act = consultar_resumen_24h(gw_id)
-        act_txt = f"{act:.2f} RMS" if act is not None else "sin datos aún"
-        await query.message.reply_text(
-            f"📊 Últimas 24 h ({gw_id}):\n"
-            f"• Arenero: {zonas['arenero']} visitas\n"
-            f"• Comedero: {zonas['comedero']} visitas\n"
-            f"• Bebedero: {zonas['bebedero']} visitas\n"
-            f"• Actividad media: {act_txt}",
-            reply_markup=teclado_principal(),
-        )
+        texto = construir_reporte_estado(gw_id)
+        await editar_o_enviar(query, texto, reply_markup=teclado_estado())
 
     elif data == "menu_liberar":
         gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
         if not gws.data:
-            await query.message.reply_text("No tienes gateways vinculados.", reply_markup=teclado_principal())
+            await editar_o_enviar(query, "No tienes gateways vinculados.", reply_markup=teclado_principal())
             return
         gw_ids = [g["gw_id"] for g in gws.data]
         mascotas = (
@@ -408,38 +590,36 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
             .execute()
         )
         if not mascotas.data:
-            await query.message.reply_text("No tienes collares activos para liberar.", reply_markup=teclado_principal())
+            await editar_o_enviar(query, "No tienes collares activos para liberar.", reply_markup=teclado_volver())
             return
         botones = [
             [InlineKeyboardButton(f"Archivar a {m['nombre_gato']} ({m['tag_id']})", callback_data=f"confirmar_liberar:{m['mascota_id']}")]
             for m in mascotas.data
         ]
-        botones.append([InlineKeyboardButton("❌ Cancelar", callback_data="cancelar")])
-        await query.message.reply_text(
-            "Selecciona el collar que deseas liberar.\n"
-            "El historial anterior quedará archivado y el collar quedará listo para una nueva mascota desde cero:",
+        botones.append([InlineKeyboardButton("❌ Cancelar", callback_data="volver_menu")])
+        await editar_o_enviar(
+            query,
+            "🔄 Selecciona el collar que deseas liberar.\n"
+            "El historial anterior quedará archivado y el collar quedará listo para una nueva mascota:",
             reply_markup=InlineKeyboardMarkup(botones),
         )
 
     elif data.startswith("confirmar_liberar:"):
         m_id = int(data.split(":")[1])
         botones = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Sí, archivar y liberar collar", callback_data=f"ejecutar_liberar:{m_id}")],
-            [InlineKeyboardButton("❌ Cancelar", callback_data="cancelar")],
+            [InlineKeyboardButton("✅ Sí, archivar y liberar", callback_data=f"ejecutar_liberar:{m_id}")],
+            [InlineKeyboardButton("❌ Cancelar", callback_data="volver_menu")],
         ])
-        await query.message.reply_text("¿Confirmas que deseas archivar esta mascota y dejar su collar libre?", reply_markup=botones)
+        await editar_o_enviar(query, "¿Confirmas que deseas archivar esta mascota y dejar su collar libre?", reply_markup=botones)
 
     elif data.startswith("ejecutar_liberar:"):
         m_id = int(data.split(":")[1])
         supabase.table("mascotas_tags").update({"estado": "archivado", "tag_id": None}).eq("mascota_id", m_id).execute()
-        await query.message.reply_text(
+        await editar_o_enviar(
+            query,
             "🕊️ Registro archivado correctamente. El collar ya está libre para registrarse con una nueva mascota.",
             reply_markup=teclado_principal(),
         )
-
-    elif data == "cancelar":
-        estado_usuario.pop(chat_id, None)
-        await query.message.reply_text("Acción cancelada.", reply_markup=teclado_principal())
 
 
 async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -454,14 +634,22 @@ async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if flujo["accion"] == "vincular":
         if len(partes) < 2:
-            await update.message.reply_text("Formato incorrecto. Envía ID y PIN, por ejemplo: GW_01 4829", reply_markup=teclado_principal())
+            await update.message.reply_text(
+                "Formato incorrecto. Envía ID y PIN, por ejemplo: `GW_01 4829`",
+                parse_mode="Markdown",
+                reply_markup=teclado_principal(),
+            )
             return
         resp = vincular_gateway_logica(chat_id, partes[0], partes[1])
-        await update.message.reply_text(resp, reply_markup=teclado_principal())
+        await update.message.reply_text(resp, parse_mode="Markdown", reply_markup=teclado_principal())
 
     elif flujo["accion"] == "registrar_gato":
         if len(partes) < 2:
-            await update.message.reply_text("Formato incorrecto. Envía ID del collar y nombre, por ejemplo: TAG_01 Luna", reply_markup=teclado_principal())
+            await update.message.reply_text(
+                "Formato incorrecto. Envía ID del collar y nombre, por ejemplo: `TAG_01 Luna`",
+                parse_mode="Markdown",
+                reply_markup=teclado_principal(),
+            )
             return
         tag_id = partes[0]
         nombre = " ".join(partes[1:])
@@ -470,7 +658,7 @@ async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
         existente = obtener_mascota_activa(tag_id)
         if existente:
             await update.message.reply_text(
-                f"⛔ El collar `{tag_id}` ya está en uso por {existente['nombre_gato']}. Libéralo primero si deseas reutilizarlo.",
+                f"⛔ El collar `{tag_id}` ya está en uso por {esc_md(existente['nombre_gato'])}. Libéralo primero si deseas reutilizarlo.",
                 parse_mode="Markdown",
                 reply_markup=teclado_principal(),
             )
@@ -480,7 +668,7 @@ async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
             {"tag_id": tag_id, "nombre_gato": nombre, "gw_id": gw_id, "estado": "activo"}
         ).execute()
         await update.message.reply_text(
-            f"🐱 ¡Listo! {nombre} quedó registrado con el collar `{tag_id}`.\n"
+            f"🐱 ¡Listo! *{esc_md(nombre)}* quedó registrado con el collar `{tag_id}`.\n"
             f"Durante los primeros {DIAS_CALIBRACION} días MiauRA aprenderá su rutina base.",
             parse_mode="Markdown",
             reply_markup=teclado_principal(),

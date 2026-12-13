@@ -1,0 +1,5 @@
+firmware/
+__pycache__/
+*.pyc
+.env
+
