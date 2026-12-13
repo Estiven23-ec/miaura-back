@@ -51,6 +51,7 @@ estado_usuario = {}       # {chat_id: {"accion": "..."}}
 ultimas_alertas = {}      # {(gw_id, clave): timestamp}
 resumen_enviado_dia = {}  # {gw_id: "YYYY-MM-DD"}
 estado_gateways = {}      # {gw_id: {"online": bool, "ultimo_ts": float}}
+mensajes_estado_gw = {}   # {gw_id: (chat_id, message_id)}
 
 
 # --- 1. Servidor HTTP para Render ---
@@ -126,7 +127,7 @@ def enviar_alerta_telegram(chat_id: int, texto: str, clave_antispam=None, parse_
     if clave_antispam:
         ultimo = ultimas_alertas.get(clave_antispam, 0)
         if ahora - ultimo < COOLDOWN_ALERTA_SEG:
-            return
+            return None
         ultimas_alertas[clave_antispam] = ahora
 
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -134,9 +135,23 @@ def enviar_alerta_telegram(chat_id: int, texto: str, clave_antispam=None, parse_
     if parse_mode:
         body["parse_mode"] = parse_mode
     try:
-        httpx.post(url, json=body, timeout=10)
+        resp = httpx.post(url, json=body, timeout=10)
+        data = resp.json()
+        if data.get("ok") and data.get("result"):
+            return data["result"].get("message_id")
     except Exception as e:
         print("Error enviando alerta a Telegram:", e)
+    return None
+
+
+def borrar_mensaje_telegram(chat_id: int, message_id: int):
+    if not chat_id or not message_id:
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteMessage"
+    try:
+        httpx.post(url, json={"chat_id": chat_id, "message_id": message_id}, timeout=10)
+    except Exception as e:
+        print("Error borrando mensaje en Telegram:", e)
 
 
 async def editar_o_enviar(query, texto: str, reply_markup=None, parse_mode="Markdown"):
@@ -329,18 +344,56 @@ def on_message(client, userdata, msg):
                 payload.get("estado") == "offline"
                 or payload.get("online") is False
             )
+            info_previa = estado_gateways.get(gw_id)
+            estaba_offline = (info_previa is not None and not info_previa["online"])
             estado_gateways[gw_id] = {"online": not es_offline, "ultimo_ts": time.time()}
+
+            # Si es mensaje retenido al iniciar/reconectar el backend, solo sincronizar estado sin repetir alerta
+            if msg.retain:
+                return
+
+            chat_id = obtener_chat_id(gw_id)
             if es_offline:
-                chat_id = obtener_chat_id(gw_id)
                 if chat_id:
-                    enviar_alerta_telegram(
+                    prev_msg = mensajes_estado_gw.pop(gw_id, None)
+                    if prev_msg:
+                        borrar_mensaje_telegram(prev_msg[0], prev_msg[1])
+                    msg_id = enviar_alerta_telegram(
                         chat_id,
                         f"⚠️ Tu gateway {gw_id} se ha desconectado. Revisa la energía o el Wi-Fi.",
                         clave_antispam=(gw_id, "offline"),
                     )
+                    if msg_id:
+                        mensajes_estado_gw[gw_id] = (chat_id, msg_id)
+            else:
+                ultimas_alertas.pop((gw_id, "offline"), None)
+                prev_msg = mensajes_estado_gw.pop(gw_id, None)
+                if prev_msg:
+                    borrar_mensaje_telegram(prev_msg[0], prev_msg[1])
+                if chat_id and (estaba_offline or prev_msg is not None or info_previa is None):
+                    msg_id = enviar_alerta_telegram(
+                        chat_id,
+                        f"✅ Tu gateway {gw_id} ya está conectado al Wi-Fi y en línea.",
+                    )
+                    if msg_id:
+                        mensajes_estado_gw[gw_id] = (chat_id, msg_id)
             return
 
         # Cualquier paquete de collar o nodo confirma que el Gateway está vivo
+        info_previa = estado_gateways.get(gw_id)
+        if info_previa is not None and not info_previa["online"]:
+            ultimas_alertas.pop((gw_id, "offline"), None)
+            prev_msg = mensajes_estado_gw.pop(gw_id, None)
+            if prev_msg:
+                borrar_mensaje_telegram(prev_msg[0], prev_msg[1])
+            chat_id = obtener_chat_id(gw_id)
+            if chat_id:
+                msg_id = enviar_alerta_telegram(
+                    chat_id,
+                    f"✅ Tu gateway {gw_id} ya está conectado al Wi-Fi y en línea.",
+                )
+                if msg_id:
+                    mensajes_estado_gw[gw_id] = (chat_id, msg_id)
         estado_gateways[gw_id] = {"online": True, "ultimo_ts": time.time()}
 
         if len(partes) < 4:
