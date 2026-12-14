@@ -1,4 +1,6 @@
+import io
 import json
+import math
 import os
 import ssl
 import threading
@@ -7,6 +9,10 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
 import paho.mqtt.client as mqtt
 from influxdb_client import InfluxDBClient, Point
 from influxdb_client.client.write_api import SYNCHRONOUS
@@ -223,8 +229,26 @@ def consultar_resumen_24h(gw_id: str, mascota_id=None):
       {filtro_mascota}
       |> mean()
     '''
+    q_dur_media = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -24h)
+      |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r._field == "duracion_seg")
+      {filtro_mascota}
+      |> group(columns: ["tipo_zona"])
+      |> mean()
+    '''
+    q_dur_total = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -24h)
+      |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r._field == "duracion_seg")
+      {filtro_mascota}
+      |> group(columns: ["tipo_zona"])
+      |> sum()
+    '''
 
     zonas = {"arenero": 0, "comedero": 0, "bebedero": 0, "cama": 0}
+    dur_media = {"arenero": 0.0, "comedero": 0.0, "bebedero": 0.0, "cama": 0.0}
+    dur_total = {"arenero": 0, "comedero": 0, "bebedero": 0, "cama": 0}
     act_media = None
     pico_max = None
     srr_media = None
@@ -236,6 +260,18 @@ def consultar_resumen_24h(gw_id: str, mascota_id=None):
                 z = r.values.get("tipo_zona")
                 if z in zonas:
                     zonas[z] = int(r.get_value() or 0)
+
+        for table in query_api.query(q_dur_media, org=INFLUX_ORG):
+            for r in table.records:
+                z = r.values.get("tipo_zona")
+                if z in dur_media and r.get_value() is not None:
+                    dur_media[z] = float(r.get_value())
+
+        for table in query_api.query(q_dur_total, org=INFLUX_ORG):
+            for r in table.records:
+                z = r.values.get("tipo_zona")
+                if z in dur_total and r.get_value() is not None:
+                    dur_total[z] = int(round(float(r.get_value())))
 
         for table in query_api.query(q_act, org=INFLUX_ORG):
             for r in table.records:
@@ -260,7 +296,330 @@ def consultar_resumen_24h(gw_id: str, mascota_id=None):
     except Exception as e:
         print("Error consultando InfluxDB:", e)
 
-    return zonas, act_media, pico_max, ultimo, srr_media
+    return zonas, dur_media, dur_total, act_media, pico_max, ultimo, srr_media
+
+
+def formatear_chip_zona(icono: str, etiqueta: str, visitas: int, seg_medio: float, seg_total: int, es_cama=False) -> str:
+    if visitas <= 0:
+        return f"{icono} {etiqueta} `0`"
+    if es_cama and seg_total > 0:
+        if seg_total >= 3600:
+            return f"{icono} {etiqueta} `{visitas}` (`{seg_total / 3600:.1f}h`)"
+        return f"{icono} {etiqueta} `{visitas}` (`{max(1, seg_total // 60)}m`)"
+    if seg_medio > 0:
+        return f"{icono} {etiqueta} `{visitas}` (`~{int(round(seg_medio))}s`)"
+    return f"{icono} {etiqueta} `{visitas}`"
+
+
+def _media_y_std(valores: list[float]) -> tuple[float | None, float | None]:
+    if not valores:
+        return None, None
+    n = len(valores)
+    m = sum(valores) / n
+    if n < 2:
+        return m, 0.0
+    var = sum((x - m) ** 2 for x in valores) / n
+    return m, math.sqrt(var)
+
+
+def consultar_linea_base_7d(gw_id: str, mascota_id) -> dict:
+    filtro_m = f'|> filter(fn: (r) => r.mascota_id == "{mascota_id}")' if mascota_id else ""
+    base = {
+        "visitas_7d_total": {"arenero": 0, "comedero": 0, "bebedero": 0, "cama": 0},
+        "visitas_diarias": {"arenero": [], "comedero": [], "bebedero": [], "cama": []},
+        "dur_arenero": [],
+        "rms_diario": [],
+        "srr_lecturas": [],
+    }
+
+    q_vis_dia = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -7d)
+      |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r._field == "visita")
+      {filtro_m}
+      |> group(columns: ["tipo_zona"])
+      |> aggregateWindow(every: 1d, fn: sum, createEmpty: false)
+    '''
+    q_dur_are = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -7d)
+      |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r.tipo_zona == "arenero" and r._field == "duracion_seg")
+      {filtro_m}
+    '''
+    q_rms_dia = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -7d)
+      |> filter(fn: (r) => r._measurement == "actividad_collar" and r.gw_id == "{gw_id}" and r._field == "actividad_rms")
+      {filtro_m}
+      |> aggregateWindow(every: 1d, fn: mean, createEmpty: false)
+    '''
+    q_srr_7d = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -7d)
+      |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r._field == "srr_rpm")
+      {filtro_m}
+    '''
+
+    try:
+        for table in query_api.query(q_vis_dia, org=INFLUX_ORG):
+            for r in table.records:
+                z = r.values.get("tipo_zona")
+                val = r.get_value()
+                if z in base["visitas_diarias"] and val is not None:
+                    v = float(val)
+                    base["visitas_diarias"][z].append(v)
+                    base["visitas_7d_total"][z] += int(v)
+
+        for table in query_api.query(q_dur_are, org=INFLUX_ORG):
+            for r in table.records:
+                if r.get_value() is not None and float(r.get_value()) > 0:
+                    base["dur_arenero"].append(float(r.get_value()))
+
+        for table in query_api.query(q_rms_dia, org=INFLUX_ORG):
+            for r in table.records:
+                if r.get_value() is not None:
+                    base["rms_diario"].append(float(r.get_value()))
+
+        for table in query_api.query(q_srr_7d, org=INFLUX_ORG):
+            for r in table.records:
+                if r.get_value() is not None and float(r.get_value()) > 0:
+                    base["srr_lecturas"].append(float(r.get_value()))
+    except Exception as e:
+        print("Error consultando línea base 7d:", e)
+
+    return base
+
+
+def _evaluar_contraste(hoy_val, min_clin, max_clin, media_g, std_g, unidad="") -> str:
+    if hoy_val is None:
+        return "⚪ Sin lecturas hoy"
+    fuera_clinico = (min_clin is not None and hoy_val < min_clin) or (max_clin is not None and hoy_val > max_clin)
+    if fuera_clinico:
+        return f"🔴 Fuera de rango clínico (`{hoy_val}{unidad}`)"
+    if media_g is not None and media_g > 0:
+        umbral_desv = max(1.8 * (std_g or 0.0), 0.35 * media_g)
+        if abs(hoy_val - media_g) > umbral_desv:
+            pct = ((hoy_val - media_g) / media_g) * 100.0
+            signo = "+" if pct >= 0 else ""
+            return f"🟡 Atípico vs. su rutina (`{signo}{pct:.0f}%`)"
+    return "🟢 Dentro de rango normal"
+
+
+def construir_contraste_clinico(gw_id: str) -> str:
+    mascotas = (
+        supabase.table("mascotas_tags")
+        .select("mascota_id, nombre_gato, tag_id, creado_en")
+        .eq("gw_id", gw_id)
+        .eq("estado", "activo")
+        .execute()
+    ).data or []
+
+    if not mascotas:
+        return "🩺 *Contraste Clínico*\nRegistra primero una mascota para comparar su rutina aprendida contra los rangos veterinarios."
+
+    lineas = [
+        "🩺 *Contraste: Literatura Veterinaria vs. Rutina del Gato*",
+        f"📡 Gateway `{gw_id}` · Ventana base: `últimos 7 días`",
+    ]
+
+    for m in mascotas:
+        m_id = m["mascota_id"]
+        nombre = esc_md(m["nombre_gato"])
+        zonas, dur_m, _, act_hoy, _, _, srr_hoy = consultar_resumen_24h(gw_id, m_id)
+        base = consultar_linea_base_7d(gw_id, m_id)
+
+        are_m, are_sd = _media_y_std(base["visitas_diarias"]["arenero"])
+        dur_m7, dur_sd7 = _media_y_std(base["dur_arenero"])
+        com_m, com_sd = _media_y_std(base["visitas_diarias"]["comedero"])
+        beb_m, beb_sd = _media_y_std(base["visitas_diarias"]["bebedero"])
+        srr_m, srr_sd = _media_y_std(base["srr_lecturas"])
+        rms_m, rms_sd = _media_y_std(base["rms_diario"])
+
+        lineas.append(f"\n🐱 *{nombre}* (`{m['tag_id']}`)")
+
+        # 1. Arenero (frecuencia)
+        txt_base_are = f"`{are_m:.1f}±{are_sd:.1f}/d`" if are_m is not None else "`aprendiendo`"
+        est_are = _evaluar_contraste(
+            zonas["arenero"] if base["visitas_7d_total"]["arenero"] > 0 or zonas["arenero"] > 0 else None,
+            1, 6, are_m, are_sd,
+        )
+        lineas.append(f"• *Arenero (visitas):* Ref `2–5/d` | Base {txt_base_are} | Hoy `{zonas['arenero']}` → {est_are}")
+
+        # 2. Arenero (duración por visita)
+        dur_hoy = round(dur_m["arenero"]) if zonas["arenero"] > 0 else None
+        txt_base_dur = f"`{dur_m7:.0f}±{dur_sd7:.0f}s`" if dur_m7 is not None else "`aprendiendo`"
+        txt_hoy_dur = f"`{dur_hoy}s`" if dur_hoy is not None else "`--`"
+        est_dur = _evaluar_contraste(dur_hoy, 10, 180, dur_m7, dur_sd7, "s")
+        lineas.append(f"• *Tiempo Arenero:* Ref `30–120s` | Base {txt_base_dur} | Hoy {txt_hoy_dur} → {est_dur}")
+
+        # 3. Comedero
+        txt_base_com = f"`{com_m:.1f}±{com_sd:.1f}/d`" if com_m is not None else "`aprendiendo`"
+        est_com = _evaluar_contraste(
+            zonas["comedero"] if base["visitas_7d_total"]["comedero"] > 0 or zonas["comedero"] > 0 else None,
+            2, 20, com_m, com_sd,
+        )
+        lineas.append(f"• *Comedero:* Ref `4–16/d` | Base {txt_base_com} | Hoy `{zonas['comedero']}` → {est_com}")
+
+        # 4. Bebedero
+        txt_base_beb = f"`{beb_m:.1f}±{beb_sd:.1f}/d`" if beb_m is not None else "`aprendiendo`"
+        est_beb = _evaluar_contraste(
+            zonas["bebedero"] if base["visitas_7d_total"]["bebedero"] > 0 or zonas["bebedero"] > 0 else None,
+            1, 15, beb_m, beb_sd,
+        )
+        lineas.append(f"• *Bebedero:* Ref `3–10/d` | Base {txt_base_beb} | Hoy `{zonas['bebedero']}` → {est_beb}")
+
+        # 5. SRR (Cama)
+        txt_base_srr = f"`{srr_m:.1f}±{srr_sd:.1f}`" if srr_m is not None else "`aprendiendo`"
+        txt_hoy_srr = f"`{srr_hoy:.1f} rpm`" if srr_hoy is not None else "`--`"
+        est_srr = _evaluar_contraste(round(srr_hoy, 1) if srr_hoy is not None else None, 12, 30, srr_m, srr_sd, " rpm")
+        lineas.append(f"• *SRR (Cama):* Ref `15–30 rpm` | Base {txt_base_srr} | Hoy {txt_hoy_srr} → {est_srr}")
+
+        # 6. Actividad dinámica (RMS)
+        txt_base_rms = f"`{rms_m:.2f}±{rms_sd:.2f}`" if rms_m is not None else "`aprendiendo`"
+        txt_hoy_rms = f"`{act_hoy:.2f} g`" if act_hoy is not None else "`--`"
+        est_rms = _evaluar_contraste(round(act_hoy, 2) if act_hoy is not None else None, None, None, rms_m, rms_sd, " g")
+        lineas.append(f"• *Actividad RMS:* Propia del gato | Base {txt_base_rms} | Hoy {txt_hoy_rms} → {est_rms}")
+
+    lineas.append("\n_🟢 Normal | 🟡 Cambio sutil en su rutina (enmascaramiento) | 🔴 Supera umbral clínico_")
+    return "\n".join(lineas)
+
+
+def generar_grafica_24h(gw_id: str) -> tuple[io.BytesIO, str]:
+    mascotas = (
+        supabase.table("mascotas_tags")
+        .select("mascota_id, nombre_gato, tag_id")
+        .eq("gw_id", gw_id)
+        .eq("estado", "activo")
+        .execute()
+    ).data or []
+
+    mascota_obj = mascotas[0] if mascotas else None
+    m_id = mascota_obj["mascota_id"] if mascota_obj else None
+    titulo_gato = f"{mascota_obj['nombre_gato']} ({mascota_obj['tag_id']})" if mascota_obj else gw_id
+    filtro_m = f'|> filter(fn: (r) => r.mascota_id == "{m_id}")' if m_id else ""
+
+    q_rms_hora = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -24h)
+      |> filter(fn: (r) => r._measurement == "actividad_collar" and r.gw_id == "{gw_id}" and r._field == "actividad_rms")
+      {filtro_m}
+      |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)
+    '''
+    q_srr_hora = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -24h)
+      |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r._field == "srr_rpm")
+      {filtro_m}
+      |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)
+    '''
+
+    tiempos_rms, vals_rms = [], []
+    tiempos_srr, vals_srr = [], []
+
+    try:
+        for table in query_api.query(q_rms_hora, org=INFLUX_ORG):
+            for r in table.records:
+                if r.get_time() and r.get_value() is not None:
+                    tiempos_rms.append(r.get_time().astimezone(TZ_EC))
+                    vals_rms.append(float(r.get_value()))
+
+        for table in query_api.query(q_srr_hora, org=INFLUX_ORG):
+            for r in table.records:
+                if r.get_time() and r.get_value() is not None:
+                    tiempos_srr.append(r.get_time().astimezone(TZ_EC))
+                    vals_srr.append(float(r.get_value()))
+    except Exception as e:
+        print("Error consultando serie horaria:", e)
+
+    zonas, dur_media, dur_total, act_media, _, _, srr_media = consultar_resumen_24h(gw_id, m_id)
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.2, 6.4), facecolor="#0f172a")
+    fig.subplots_adjust(hspace=0.42, top=0.90, bottom=0.10, left=0.10, right=0.90)
+    fig.suptitle(f"MiauRA · Reporte Visual 24 h — {titulo_gato}", color="#f8fafc", fontsize=13, fontweight="bold")
+
+    # --- Panel 1: Actividad horaria (RMS) y SRR ---
+    ax1.set_facecolor("#1e293b")
+    for sp in ax1.spines.values():
+        sp.set_color("#334155")
+    ax1.tick_params(colors="#cbd5e1", labelsize=9)
+    ax1.grid(True, linestyle="--", alpha=0.25, color="#94a3b8")
+
+    if tiempos_rms:
+        ax1.plot(tiempos_rms, vals_rms, color="#38bdf8", marker="o", linewidth=2.2, markersize=5, label="Actividad (RMS g)")
+        ax1.fill_between(tiempos_rms, vals_rms, color="#38bdf8", alpha=0.15)
+        ax1.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=TZ_EC))
+        ax1.set_ylabel("Actividad (RMS g)", color="#38bdf8", fontsize=10)
+    else:
+        ax1.text(0.5, 0.5, "Sin lecturas horarias del collar en las últimas 24 h",
+                 transform=ax1.transAxes, ha="center", va="center", color="#94a3b8", fontsize=10)
+        ax1.set_ylabel("Actividad (RMS g)", color="#38bdf8", fontsize=10)
+
+    if tiempos_srr:
+        ax1_b = ax1.twinx()
+        ax1_b.plot(tiempos_srr, vals_srr, color="#f472b6", marker="s", linewidth=1.8, markersize=5, label="SRR (rpm)")
+        ax1_b.axhline(30, color="#ef4444", linestyle=":", linewidth=1.2, label="Límite SRR (30 rpm)")
+        ax1_b.set_ylabel("Respiración SRR (rpm)", color="#f472b6", fontsize=10)
+        ax1_b.tick_params(colors="#f472b6", labelsize=9)
+        for sp in ax1_b.spines.values():
+            sp.set_color("#334155")
+
+    ax1.set_title("Curva Horaria de Actividad y Respiración (UTC-5)", color="#e2e8f0", fontsize=10.5, pad=8)
+
+    # --- Panel 2: Visitas por Zona vs. Referencia Clínica ---
+    ax2.set_facecolor("#1e293b")
+    for sp in ax2.spines.values():
+        sp.set_color("#334155")
+    ax2.tick_params(colors="#cbd5e1", labelsize=9.5)
+    ax2.grid(True, axis="y", linestyle="--", alpha=0.25, color="#94a3b8")
+
+    etiquetas = [
+        "Arenero\n(ref: 2-5/d)",
+        "Comedero\n(ref: 4-16/d)",
+        "Bebedero\n(ref: 3-10/d)",
+        "Cama\n(descansos)",
+    ]
+    conteos = [zonas["arenero"], zonas["comedero"], zonas["bebedero"], zonas["cama"]]
+    colores = ["#fbbf24", "#4ade80", "#38bdf8", "#a78bfa"]
+
+    barras = ax2.bar(etiquetas, conteos, color=colores, width=0.52, edgecolor="#0f172a", linewidth=1.2)
+    max_y = max(max(conteos) + 2, 6)
+    ax2.set_ylim(0, max_y)
+    ax2.set_ylabel("Visitas (24 h)", color="#e2e8f0", fontsize=10)
+    ax2.set_title("Frecuencia por Estación y Permanencia Media", color="#e2e8f0", fontsize=10.5, pad=8)
+
+    claves_z = ["arenero", "comedero", "bebedero", "cama"]
+    for bar, clave, v in zip(barras, claves_z, conteos):
+        extra = ""
+        if v > 0:
+            if clave == "cama" and dur_total["cama"] > 0:
+                extra = f" ({max(1, dur_total['cama'] // 60)}m)"
+            elif dur_media[clave] > 0:
+                extra = f" (~{int(round(dur_media[clave]))}s)"
+        ax2.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height() + 0.18,
+            f"{v}{extra}",
+            ha="center",
+            va="bottom",
+            color="#f8fafc",
+            fontsize=9.5,
+            fontweight="bold",
+        )
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=145)
+    plt.close(fig)
+    buf.seek(0)
+
+    act_str = f"`{act_media:.2f} g`" if act_media is not None else "`sin datos`"
+    srr_str = f" · SRR `{srr_media:.1f} rpm`" if srr_media is not None else ""
+    caption = (
+        f"📈 *Resumen Visual 24 h — {esc_md(titulo_gato)}*\n"
+        f"• Actividad media: {act_str}{srr_str}\n"
+        f"• Arenero `{zonas['arenero']}` · Comedero `{zonas['comedero']}` · "
+        f"Bebedero `{zonas['bebedero']}` · Cama `{zonas['cama']}`"
+    )
+    return buf, caption
 
 
 def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 h)*") -> str:
@@ -281,7 +640,7 @@ def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 
 
     if mascotas:
         for m in mascotas:
-            zonas, act_media, pico_max, ultimo, srr_media = consultar_resumen_24h(gw_id, m["mascota_id"])
+            zonas, dur_media, dur_total, act_media, pico_max, ultimo, srr_media = consultar_resumen_24h(gw_id, m["mascota_id"])
             nombre = esc_md(m["nombre_gato"])
             tag = m["tag_id"]
             creado = datetime.fromisoformat(m["creado_en"].replace("Z", "+00:00"))
@@ -321,13 +680,16 @@ def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 
                 lineas.append(f"• Respiración reposo (SRR): 🫁 `{srr_media:.1f} rpm`")
 
             lineas.append(
-                f"• Zonas: 🪣 Arenero `{zonas['arenero']}` · "
-                f"🍽️ Comedero `{zonas['comedero']}` · "
-                f"💧 Bebedero `{zonas['bebedero']}` · "
-                f"🛏️ Cama `{zonas['cama']}`"
+                "• Zonas: "
+                + " · ".join([
+                    formatear_chip_zona("🪣", "Arenero", zonas["arenero"], dur_media["arenero"], dur_total["arenero"]),
+                    formatear_chip_zona("🍽️", "Comedero", zonas["comedero"], dur_media["comedero"], dur_total["comedero"]),
+                    formatear_chip_zona("💧", "Bebedero", zonas["bebedero"], dur_media["bebedero"], dur_total["bebedero"]),
+                    formatear_chip_zona("🛏️", "Cama", zonas["cama"], dur_media["cama"], dur_total["cama"], es_cama=True),
+                ])
             )
     else:
-        zonas, act_media, pico_max, ultimo, srr_media = consultar_resumen_24h(gw_id)
+        zonas, dur_media, dur_total, act_media, pico_max, ultimo, srr_media = consultar_resumen_24h(gw_id)
         lineas.append("\n_No tienes gatos registrados todavía (usa «Registrar Gato»)._")
         if ultimo["bateria_v"] is not None:
             bat_v = float(ultimo["bateria_v"])
@@ -340,10 +702,13 @@ def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 
         if srr_media is not None:
             lineas.append(f"• Respiración reposo (SRR): 🫁 `{srr_media:.1f} rpm`")
         lineas.append(
-            f"• Zonas: 🪣 Arenero `{zonas['arenero']}` · "
-            f"🍽️ Comedero `{zonas['comedero']}` · "
-            f"💧 Bebedero `{zonas['bebedero']}` · "
-            f"🛏️ Cama `{zonas['cama']}`"
+            "• Zonas: "
+            + " · ".join([
+                formatear_chip_zona("🪣", "Arenero", zonas["arenero"], dur_media["arenero"], dur_total["arenero"]),
+                formatear_chip_zona("🍽️", "Comedero", zonas["comedero"], dur_media["comedero"], dur_total["comedero"]),
+                formatear_chip_zona("💧", "Bebedero", zonas["bebedero"], dur_media["bebedero"], dur_total["bebedero"]),
+                formatear_chip_zona("🛏️", "Cama", zonas["cama"], dur_media["cama"], dur_total["cama"], es_cama=True),
+            ])
         )
 
     return "\n".join(lineas)
@@ -463,6 +828,7 @@ def on_message(client, userdata, msg):
         elif tipo == "nodo":
             tag_id = str(payload.get("tag_id", "desconocido"))
             tipo_zona = str(payload.get("tipo_zona", "general"))
+            duracion_seg = int(payload.get("duracion_seg", 0))
             mascota = obtener_mascota_activa(tag_id)
             m_id = str(mascota["mascota_id"]) if mascota else "sin_asignar"
 
@@ -473,13 +839,25 @@ def on_message(client, userdata, msg):
                 .tag("tipo_zona", tipo_zona)
                 .tag("tag_id", tag_id)
                 .tag("mascota_id", m_id)
-                .field("duracion_seg", int(payload.get("duracion_seg", 0)))
+                .field("duracion_seg", duracion_seg)
                 .field("visita", int(payload.get("visita", 1)))
             )
             srr_val = payload.get("srr_rpm")
             if srr_val is not None and float(srr_val) > 0:
                 punto = punto.field("srr_rpm", float(srr_val))
             write_api.write(bucket=INFLUX_BUCKET, org=INFLUX_ORG, record=punto)
+
+            # Alerta clínica aguda inmediata: permanencia prolongada en arenero (> 180 s = posible estranguria/obstrucción)
+            if tipo_zona == "arenero" and duracion_seg >= 180:
+                chat_id = obtener_chat_id(gw_id)
+                if chat_id:
+                    nombre_g = mascota["nombre_gato"] if mascota else tag_id
+                    enviar_alerta_telegram(
+                        chat_id,
+                        f"🚨 Alerta clínica aguda ({nombre_g}): permaneció {duracion_seg} s ({duracion_seg / 60:.1f} min) continuos en el arenero. "
+                        f"Una permanencia mayor a 3 min puede indicar esfuerzo urinario u obstrucción (estranguria).",
+                        clave_antispam=(gw_id, f"estranguria_{m_id}"),
+                    )
 
     except Exception as e:
         print(f"Error procesando mensaje en {topic}:", e)
@@ -516,19 +894,49 @@ def monitor_salud_y_resumen():
                     if dias_activo < DIAS_CALIBRACION:
                         continue
 
-                    zonas, _, _, _, srr_media = consultar_resumen_24h(gw_id, m["mascota_id"])
+                    zonas, dur_media, _, _, _, _, srr_media = consultar_resumen_24h(gw_id, m["mascota_id"])
                     if zonas["arenero"] >= 7:
                         enviar_alerta_telegram(
                             chat_id,
-                            f"🚨 Alerta de salud ({m['nombre_gato']}): registró {zonas['arenero']} visitas al arenero en las últimas 24 h. Conviene observar si presenta molestias urinarias.",
+                            f"🚨 Alerta urinaria ({m['nombre_gato']}): registró {zonas['arenero']} visitas al arenero en las últimas 24 h (rango sano: 2–5). Conviene observar posibles signos de cistitis o FLUTD.",
                             clave_antispam=(gw_id, f"arenero_alto_{m['mascota_id']}"),
                         )
-                    if srr_media is not None and srr_media >= 38.0:
+                    if zonas["arenero"] >= 2 and dur_media["arenero"] >= 150:
                         enviar_alerta_telegram(
                             chat_id,
-                            f"🚨 Alerta respiratoria ({m['nombre_gato']}): frecuencia respiratoria en reposo promedio de {srr_media:.1f} rpm en las últimas 24 h (rango normal < 30 rpm).",
+                            f"⚠️ Alerta de esfuerzo en arenero ({m['nombre_gato']}): tiempo promedio de {dur_media['arenero']:.0f} s por visita en las últimas 24 h (normal < 120 s).",
+                            clave_antispam=(gw_id, f"arenero_lento_{m['mascota_id']}"),
+                        )
+                    if srr_media is not None and srr_media >= 35.0:
+                        enviar_alerta_telegram(
+                            chat_id,
+                            f"🚨 Alerta respiratoria ({m['nombre_gato']}): frecuencia respiratoria en reposo promedio de {srr_media:.1f} rpm en las últimas 24 h (rango clínico normal < 30 rpm).",
                             clave_antispam=(gw_id, f"srr_alto_{m['mascota_id']}"),
                         )
+
+                    # Alertas de ausencia 24 h (solo si el Gateway está online y esa estación ya tuvo uso en los últimos 7 días)
+                    gw_vivo = estado_gateways.get(gw_id, {}).get("online", False)
+                    if gw_vivo:
+                        base_7d = consultar_linea_base_7d(gw_id, m["mascota_id"])
+                        tot_7d = base_7d["visitas_7d_total"]
+                        if tot_7d["arenero"] >= 3 and zonas["arenero"] == 0:
+                            enviar_alerta_telegram(
+                                chat_id,
+                                f"🚨 Alerta de ausencia en arenero ({m['nombre_gato']}): lleva 24 h sin registrar visitas al arenero.",
+                                clave_antispam=(gw_id, f"sin_arenero_{m['mascota_id']}"),
+                            )
+                        if tot_7d["comedero"] >= 3 and zonas["comedero"] == 0:
+                            enviar_alerta_telegram(
+                                chat_id,
+                                f"⚠️ Alerta nutricional ({m['nombre_gato']}): lleva 24 h sin registrar visitas al comedero.",
+                                clave_antispam=(gw_id, f"sin_comedero_{m['mascota_id']}"),
+                            )
+                        if tot_7d["bebedero"] >= 3 and zonas["bebedero"] == 0:
+                            enviar_alerta_telegram(
+                                chat_id,
+                                f"⚠️ Alerta de hidratación ({m['nombre_gato']}): lleva 24 h sin registrar visitas al bebedero.",
+                                clave_antispam=(gw_id, f"sin_bebedero_{m['mascota_id']}"),
+                            )
 
                 # 2) Resumen diario a las 20:00 hora Ecuador
                 if ahora_ec.hour == 20 and resumen_enviado_dia.get(gw_id) != hoy_str:
@@ -560,9 +968,23 @@ def teclado_principal():
 def teclado_estado():
     return InlineKeyboardMarkup([
         [
+            InlineKeyboardButton("📈 Gráfica 24 h", callback_data="menu_grafica"),
+            InlineKeyboardButton("🩺 Contraste Clínico", callback_data="menu_contraste"),
+        ],
+        [
             InlineKeyboardButton("🔄 Actualizar", callback_data="menu_estado"),
             InlineKeyboardButton("⬅️ Menú", callback_data="volver_menu"),
-        ]
+        ],
+    ])
+
+
+def teclado_contraste():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📊 Estado 24 h", callback_data="menu_estado"),
+            InlineKeyboardButton("📈 Gráfica 24 h", callback_data="menu_grafica"),
+        ],
+        [InlineKeyboardButton("⬅️ Volver al menú", callback_data="volver_menu")],
     ])
 
 
@@ -670,6 +1092,33 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gw_id = gws.data[0]["gw_id"]
         texto = construir_reporte_estado(gw_id)
         await editar_o_enviar(query, texto, reply_markup=teclado_estado())
+
+    elif data == "menu_contraste":
+        gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+        if not gws.data:
+            await editar_o_enviar(query, "Primero vincula un gateway.", reply_markup=teclado_principal())
+            return
+        gw_id = gws.data[0]["gw_id"]
+        texto = construir_contraste_clinico(gw_id)
+        await editar_o_enviar(query, texto, reply_markup=teclado_contraste())
+
+    elif data == "menu_grafica":
+        gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+        if not gws.data:
+            await editar_o_enviar(query, "Primero vincula un gateway.", reply_markup=teclado_principal())
+            return
+        gw_id = gws.data[0]["gw_id"]
+        try:
+            img_buf, caption = generar_grafica_24h(gw_id)
+            await query.message.reply_photo(
+                photo=img_buf,
+                caption=caption,
+                parse_mode="Markdown",
+                reply_markup=teclado_volver(),
+            )
+        except Exception as e:
+            print("Error generando gráfica 24h:", e)
+            await query.message.reply_text("No se pudo generar la gráfica en este momento.", reply_markup=teclado_volver())
 
     elif data == "menu_liberar":
         gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
