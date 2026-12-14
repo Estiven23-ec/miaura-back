@@ -215,10 +215,18 @@ def consultar_resumen_24h(gw_id: str, mascota_id=None):
       {filtro_mascota}
       |> last()
     '''
+    q_srr = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: -24h)
+      |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r._field == "srr_rpm")
+      {filtro_mascota}
+      |> mean()
+    '''
 
-    zonas = {"arenero": 0, "comedero": 0, "bebedero": 0}
+    zonas = {"arenero": 0, "comedero": 0, "bebedero": 0, "cama": 0}
     act_media = None
     pico_max = None
+    srr_media = None
     ultimo = {"bateria_v": None, "rssi": None, "actividad_rms": None, "pico_g": None, "hora": None}
 
     try:
@@ -243,10 +251,15 @@ def consultar_resumen_24h(gw_id: str, mascota_id=None):
                     ultimo[campo] = r.get_value()
                 if r.get_time() and (ultimo["hora"] is None or r.get_time() > ultimo["hora"]):
                     ultimo["hora"] = r.get_time()
+
+        for table in query_api.query(q_srr, org=INFLUX_ORG):
+            for r in table.records:
+                if r.get_value() is not None:
+                    srr_media = float(r.get_value())
     except Exception as e:
         print("Error consultando InfluxDB:", e)
 
-    return zonas, act_media, pico_max, ultimo
+    return zonas, act_media, pico_max, ultimo, srr_media
 
 
 def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 h)*") -> str:
@@ -267,7 +280,7 @@ def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 
 
     if mascotas:
         for m in mascotas:
-            zonas, act_media, pico_max, ultimo = consultar_resumen_24h(gw_id, m["mascota_id"])
+            zonas, act_media, pico_max, ultimo, srr_media = consultar_resumen_24h(gw_id, m["mascota_id"])
             nombre = esc_md(m["nombre_gato"])
             tag = m["tag_id"]
             creado = datetime.fromisoformat(m["creado_en"].replace("Z", "+00:00"))
@@ -291,13 +304,17 @@ def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 
             else:
                 lineas.append("• Actividad: sin datos aún")
 
+            if srr_media is not None:
+                lineas.append(f"• Respiración reposo (SRR): 🫁 `{srr_media:.1f} rpm`")
+
             lineas.append(
                 f"• Zonas: 🪣 Arenero `{zonas['arenero']}` · "
                 f"🍽️ Comedero `{zonas['comedero']}` · "
-                f"💧 Bebedero `{zonas['bebedero']}`"
+                f"💧 Bebedero `{zonas['bebedero']}` · "
+                f"🛏️ Cama `{zonas['cama']}`"
             )
     else:
-        zonas, act_media, pico_max, ultimo = consultar_resumen_24h(gw_id)
+        zonas, act_media, pico_max, ultimo, srr_media = consultar_resumen_24h(gw_id)
         lineas.append("\n_No tienes gatos registrados todavía (usa «Registrar Gato»)._")
         if ultimo["bateria_v"] is not None:
             bat_v = float(ultimo["bateria_v"])
@@ -307,10 +324,13 @@ def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 
             )
         act_txt = f"`{act_media:.2f} RMS` ({etiqueta_actividad(act_media)})" if act_media is not None else "sin datos aún"
         lineas.append(f"• Actividad general: {act_txt}")
+        if srr_media is not None:
+            lineas.append(f"• Respiración reposo (SRR): 🫁 `{srr_media:.1f} rpm`")
         lineas.append(
             f"• Zonas: 🪣 Arenero `{zonas['arenero']}` · "
             f"🍽️ Comedero `{zonas['comedero']}` · "
-            f"💧 Bebedero `{zonas['bebedero']}`"
+            f"💧 Bebedero `{zonas['bebedero']}` · "
+            f"🛏️ Cama `{zonas['cama']}`"
         )
 
     return "\n".join(lineas)
@@ -443,6 +463,9 @@ def on_message(client, userdata, msg):
                 .field("duracion_seg", int(payload.get("duracion_seg", 0)))
                 .field("visita", int(payload.get("visita", 1)))
             )
+            srr_val = payload.get("srr_rpm")
+            if srr_val is not None and float(srr_val) > 0:
+                punto = punto.field("srr_rpm", float(srr_val))
             write_api.write(bucket=INFLUX_BUCKET, org=INFLUX_ORG, record=punto)
 
     except Exception as e:
@@ -480,12 +503,18 @@ def monitor_salud_y_resumen():
                     if dias_activo < DIAS_CALIBRACION:
                         continue
 
-                    zonas, _, _, _ = consultar_resumen_24h(gw_id, m["mascota_id"])
+                    zonas, _, _, _, srr_media = consultar_resumen_24h(gw_id, m["mascota_id"])
                     if zonas["arenero"] >= 7:
                         enviar_alerta_telegram(
                             chat_id,
                             f"🚨 Alerta de salud ({m['nombre_gato']}): registró {zonas['arenero']} visitas al arenero en las últimas 24 h. Conviene observar si presenta molestias urinarias.",
                             clave_antispam=(gw_id, f"arenero_alto_{m['mascota_id']}"),
+                        )
+                    if srr_media is not None and srr_media >= 38.0:
+                        enviar_alerta_telegram(
+                            chat_id,
+                            f"🚨 Alerta respiratoria ({m['nombre_gato']}): frecuencia respiratoria en reposo promedio de {srr_media:.1f} rpm en las últimas 24 h (rango normal < 30 rpm).",
+                            clave_antispam=(gw_id, f"srr_alto_{m['mascota_id']}"),
                         )
 
                 # 2) Resumen diario a las 20:00 hora Ecuador
