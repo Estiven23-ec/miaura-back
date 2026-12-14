@@ -39,6 +39,7 @@ MQTT_PASS = os.environ["MQTT_PASS"]
 TZ_EC = timezone(timedelta(hours=-5))  # Hora de Ecuador (UTC-5)
 COOLDOWN_ALERTA_SEG = 6 * 3600         # 6 horas entre alertas repetidas
 DIAS_CALIBRACION = 7
+TIMEOUT_COLLAR_SEG = 120               # > 2 min sin paquetes = collar sin señal actual
 
 # --- Clientes de Bases de Datos ---
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
@@ -292,9 +293,21 @@ def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 
             if ultimo["bateria_v"] is not None:
                 bat_v = float(ultimo["bateria_v"])
                 bat_pct = porcentaje_bateria(bat_v)
-                rssi_txt = f"{int(ultimo['rssi'])} dBm" if ultimo["rssi"] is not None else "N/D"
-                lineas.append(f"• Batería: 🔋 `{bat_v:.2f} V` ({bat_pct}%) · Señal: `{rssi_txt}`")
-                lineas.append(f"• Último paquete: 🕒 {formatear_hace(ultimo['hora'])}")
+                edad_seg = (
+                    (time.time() - ultimo["hora"].timestamp())
+                    if ultimo["hora"] is not None
+                    else 999999
+                )
+                gw_offline = (gw_id in estado_gateways and not estado_gateways[gw_id]["online"])
+                collar_activo = (edad_seg <= TIMEOUT_COLLAR_SEG) and not gw_offline
+
+                if collar_activo:
+                    rssi_txt = f"`{int(ultimo['rssi'])} dBm`" if ultimo["rssi"] is not None else "`N/D`"
+                    lineas.append(f"• Collar: 🟢 En línea ({formatear_hace(ultimo['hora'])}) · Señal: {rssi_txt}")
+                    lineas.append(f"• Batería: 🔋 `{bat_v:.2f} V` ({bat_pct}%)")
+                else:
+                    lineas.append(f"• Collar: 🔴 Sin señal actual (último paquete {formatear_hace(ultimo['hora'])})")
+                    lineas.append(f"• Última batería: 🔋 `{bat_v:.2f} V` ({bat_pct}%)")
             else:
                 lineas.append("• Collar: ⚪ Sin lecturas en las últimas 24 h")
 
