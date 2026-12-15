@@ -1,3 +1,5 @@
+import asyncio
+import hashlib
 import io
 import json
 import math
@@ -6,7 +8,7 @@ import ssl
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import matplotlib
@@ -17,8 +19,8 @@ import paho.mqtt.client as mqtt
 from influxdb_client import InfluxDBClient, Point
 from influxdb_client.client.write_api import SYNCHRONOUS
 from supabase import create_client
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import BadRequest
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -46,6 +48,8 @@ TZ_EC = timezone(timedelta(hours=-5))  # Hora de Ecuador (UTC-5)
 COOLDOWN_ALERTA_SEG = 6 * 3600         # 6 horas entre alertas repetidas
 DIAS_CALIBRACION = 7
 TIMEOUT_COLLAR_SEG = 120               # > 2 min sin paquetes = collar sin señal actual
+RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+WEBHOOK_PATH = "/webhook/" + hashlib.sha256(TELEGRAM_TOKEN.encode("utf-8")).hexdigest()[:24]
 
 # --- Clientes de Bases de Datos ---
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
@@ -60,8 +64,33 @@ resumen_enviado_dia = {}  # {gw_id: "YYYY-MM-DD"}
 estado_gateways = {}      # {gw_id: {"online": bool, "ultimo_ts": float}}
 mensajes_estado_gw = {}   # {gw_id: (chat_id, message_id)}
 
+tg_app = None
+tg_loop = None
 
-# --- 1. Servidor HTTP para Render ---
+MARKUP_ACCESO_RAPIDO = {
+    "inline_keyboard": [
+        [
+            {"text": "📊 Estado de Hoy", "callback_data": "menu_estado"},
+            {"text": "🐾 Menú Principal", "callback_data": "volver_menu"},
+        ]
+    ]
+}
+
+MARKUP_RESUMEN_DIARIO = {
+    "inline_keyboard": [
+        [
+            {"text": "📈 Gráfica 24 h", "callback_data": "menu_grafica"},
+            {"text": "🩺 Contraste Clínico", "callback_data": "menu_contraste"},
+        ],
+        [
+            {"text": "🔄 Actualizar", "callback_data": "menu_estado"},
+            {"text": "🐾 Menú Principal", "callback_data": "volver_menu"},
+        ],
+    ]
+}
+
+
+# --- 1. Servidor HTTP + Receptor Webhook para Render ---
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -69,15 +98,46 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"MiauRA backend activo")
 
+    def do_POST(self):
+        if self.path == WEBHOOK_PATH and tg_app is not None and tg_loop is not None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                data = json.loads(raw.decode("utf-8"))
+                update = Update.de_json(data, tg_app.bot)
+                asyncio.run_coroutine_threadsafe(tg_app.process_update(update), tg_loop)
+            except Exception as e:
+                print("Error procesando webhook de Telegram:", e)
+            self.send_response(200)
+            self.send_header("Content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
     def log_message(self, format, *args):
         return
 
 
 def start_http_server():
     port = int(os.environ.get("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
     print(f"Servidor HTTP escuchando en el puerto {port}")
     server.serve_forever()
+
+
+def keepalive_render():
+    if not RENDER_EXTERNAL_URL:
+        return
+    url = RENDER_EXTERNAL_URL.rstrip("/") + "/"
+    while True:
+        time.sleep(600)  # Cada 10 minutos
+        try:
+            httpx.get(url, timeout=10)
+        except Exception:
+            pass
 
 
 # --- Utilidades de formato y Telegram ---
@@ -129,7 +189,7 @@ def texto_estado_gateway(gw_id: str) -> str:
     return f"🟢 Online · 🕒 {formatear_hace(info['ultimo_ts'])}"
 
 
-def enviar_alerta_telegram(chat_id: int, texto: str, clave_antispam=None, parse_mode=None):
+def enviar_alerta_telegram(chat_id: int, texto: str, clave_antispam=None, parse_mode=None, reply_markup=None):
     ahora = time.time()
     if clave_antispam:
         ultimo = ultimas_alertas.get(clave_antispam, 0)
@@ -138,7 +198,11 @@ def enviar_alerta_telegram(chat_id: int, texto: str, clave_antispam=None, parse_
         ultimas_alertas[clave_antispam] = ahora
 
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    body = {"chat_id": chat_id, "text": texto}
+    body = {
+        "chat_id": chat_id,
+        "text": texto,
+        "reply_markup": reply_markup if reply_markup is not None else MARKUP_ACCESO_RAPIDO,
+    }
     if parse_mode:
         body["parse_mode"] = parse_mode
     try:
@@ -162,12 +226,27 @@ def borrar_mensaje_telegram(chat_id: int, message_id: int):
 
 
 async def editar_o_enviar(query, texto: str, reply_markup=None, parse_mode="Markdown"):
-    try:
-        await query.edit_message_text(texto, parse_mode=parse_mode, reply_markup=reply_markup)
-    except BadRequest as e:
-        if "Message is not modified" in str(e):
+    msg = query.message
+    es_foto = bool(getattr(msg, "photo", None))
+    es_mensaje_viejo = False
+    if getattr(msg, "date", None) is not None:
+        es_mensaje_viejo = (time.time() - msg.date.timestamp()) > 600  # > 10 min
+
+    # Si el botón estaba en una foto o en un mensaje viejo enterrado arriba, mandar tarjeta nueva abajo
+    if not es_foto and not es_mensaje_viejo:
+        try:
+            await query.edit_message_text(texto, parse_mode=parse_mode, reply_markup=reply_markup)
             return
-        await query.message.reply_text(texto, parse_mode=parse_mode, reply_markup=reply_markup)
+        except BadRequest as e:
+            if "Message is not modified" in str(e):
+                return
+        except TelegramError:
+            pass
+
+    try:
+        await msg.reply_text(texto, parse_mode=parse_mode, reply_markup=reply_markup)
+    except TelegramError:
+        await msg.reply_text(texto, reply_markup=reply_markup)
 
 
 def obtener_chat_id(gw_id: str):
@@ -768,7 +847,7 @@ def on_message(client, userdata, msg):
                 prev_msg = mensajes_estado_gw.pop(gw_id, None)
                 if prev_msg:
                     borrar_mensaje_telegram(prev_msg[0], prev_msg[1])
-                if chat_id and (estaba_offline or prev_msg is not None or info_previa is None):
+                if chat_id and (estaba_offline or prev_msg is not None):
                     msg_id = enviar_alerta_telegram(
                         chat_id,
                         f"✅ Tu gateway {gw_id} ya está conectado al Wi-Fi y en línea.",
@@ -941,7 +1020,12 @@ def monitor_salud_y_resumen():
                 # 2) Resumen diario a las 20:00 hora Ecuador
                 if ahora_ec.hour == 20 and resumen_enviado_dia.get(gw_id) != hoy_str:
                     texto = construir_reporte_estado(gw_id, titulo="🌙 *Resumen diario MiauRA*")
-                    enviar_alerta_telegram(chat_id, texto, parse_mode="Markdown")
+                    enviar_alerta_telegram(
+                        chat_id,
+                        texto,
+                        parse_mode="Markdown",
+                        reply_markup=MARKUP_RESUMEN_DIARIO,
+                    )
                     resumen_enviado_dia[gw_id] = hoy_str
 
         except Exception as e:
@@ -1025,6 +1109,89 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_estado(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    estado_usuario.pop(chat_id, None)
+    gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+    if not gws.data:
+        await update.message.reply_text("Primero vincula un gateway:", reply_markup=teclado_principal())
+        return
+    texto = construir_reporte_estado(gws.data[0]["gw_id"])
+    await update.message.reply_text(texto, parse_mode="Markdown", reply_markup=teclado_estado())
+
+
+async def cmd_contraste(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    estado_usuario.pop(chat_id, None)
+    gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+    if not gws.data:
+        await update.message.reply_text("Primero vincula un gateway:", reply_markup=teclado_principal())
+        return
+    texto = construir_contraste_clinico(gws.data[0]["gw_id"])
+    await update.message.reply_text(texto, parse_mode="Markdown", reply_markup=teclado_contraste())
+
+
+async def cmd_grafica(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    estado_usuario.pop(chat_id, None)
+    gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+    if not gws.data:
+        await update.message.reply_text("Primero vincula un gateway:", reply_markup=teclado_principal())
+        return
+    try:
+        img_buf, caption = generar_grafica_24h(gws.data[0]["gw_id"])
+        await update.message.reply_photo(
+            photo=img_buf,
+            caption=caption,
+            parse_mode="Markdown",
+            reply_markup=teclado_estado(),
+        )
+    except Exception as e:
+        print("Error generando gráfica 24h:", e)
+        await update.message.reply_text("No se pudo generar la gráfica en este momento.", reply_markup=teclado_principal())
+
+
+async def cmd_gatos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    estado_usuario.pop(chat_id, None)
+    gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+    if not gws.data:
+        await update.message.reply_text("No tienes gateways vinculados.", reply_markup=teclado_principal())
+        return
+    gw_ids = [g["gw_id"] for g in gws.data]
+    mascotas = (
+        supabase.table("mascotas_tags")
+        .select("*")
+        .in_("gw_id", gw_ids)
+        .eq("estado", "activo")
+        .execute()
+    )
+    lineas = ["📋 *Mis Gateways y Gatos*"]
+    for gid in gw_ids:
+        lineas.append(f"📡 `{gid}`: {texto_estado_gateway(gid)}")
+    if mascotas.data:
+        lineas.append("\n🐱 *Mascotas activas:*")
+        for m in mascotas.data:
+            creado = datetime.fromisoformat(m["creado_en"].replace("Z", "+00:00"))
+            dias = (datetime.now(timezone.utc) - creado).days
+            nota = f"(calibrando: día {dias + 1}/{DIAS_CALIBRACION})" if dias < DIAS_CALIBRACION else "(monitoreo activo)"
+            lineas.append(f"• *{esc_md(m['nombre_gato'])}* — `{m['tag_id']}` {nota}")
+    else:
+        lineas.append("\nNo tienes mascotas registradas todavía.")
+    await update.message.reply_text("\n".join(lineas), parse_mode="Markdown", reply_markup=teclado_principal())
+
+
+async def configurar_comandos_bot(application):
+    try:
+        await application.bot.set_my_commands([
+            BotCommand("menu", "🐾 Menú principal (registrar gato o gateway)"),
+            BotCommand("estado", "📊 Estado de hoy (24 h)"),
+            BotCommand("grafica", "📈 Gráfica visual de 24 h"),
+            BotCommand("contraste", "🩺 Literatura vs. rutina de mi gato"),
+            BotCommand("gatos", "📋 Mis gateways y gatos"),
+        ])
+    except Exception as e:
+        print("Aviso configurando comandos de menú:", e)
 async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -1220,18 +1387,51 @@ async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # --- Arranque principal ---
+def construir_aplicacion_telegram():
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).post_init(configurar_comandos_bot).build()
+    app.add_handler(CommandHandler(["start", "menu"], cmd_start))
+    app.add_handler(CommandHandler("estado", cmd_estado))
+    app.add_handler(CommandHandler("grafica", cmd_grafica))
+    app.add_handler(CommandHandler("contraste", cmd_contraste))
+    app.add_handler(CommandHandler("gatos", cmd_gatos))
+    app.add_handler(CallbackQueryHandler(manejar_botones))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, manejar_texto))
+    return app
+
+
+async def ejecutar_modo_webhook():
+    global tg_app, tg_loop
+    app = construir_aplicacion_telegram()
+    tg_app = app
+    tg_loop = asyncio.get_running_loop()
+
+    await app.initialize()
+    await configurar_comandos_bot(app)
+    await app.start()
+
+    threading.Thread(target=start_http_server, daemon=True).start()
+    threading.Thread(target=keepalive_render, daemon=True).start()
+
+    webhook_url = RENDER_EXTERNAL_URL.rstrip("/") + WEBHOOK_PATH
+    await app.bot.set_webhook(
+        url=webhook_url,
+        allowed_updates=["message", "callback_query"],
+    )
+    print(f"Bot de Telegram activo por Webhook en Render ({RENDER_EXTERNAL_URL})")
+    await asyncio.Event().wait()
+
+
 if __name__ == "__main__":
     print("Iniciando backend comercial de MiauRA...")
-    threading.Thread(target=start_http_server, daemon=True).start()
     threading.Thread(target=monitor_salud_y_resumen, daemon=True).start()
 
     mqtt_client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
     mqtt_client.loop_start()
 
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CallbackQueryHandler(manejar_botones))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, manejar_texto))
-
-    print("Bot de Telegram con botones iniciado...")
-    app.run_polling()
+    if RENDER_EXTERNAL_URL:
+        asyncio.run(ejecutar_modo_webhook())
+    else:
+        threading.Thread(target=start_http_server, daemon=True).start()
+        app = construir_aplicacion_telegram()
+        print("Bot de Telegram iniciado en modo Polling local...")
+        app.run_polling(drop_pending_updates=False)
