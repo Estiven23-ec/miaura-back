@@ -47,7 +47,7 @@ MQTT_PASS = os.environ["MQTT_PASS"]
 TZ_EC = timezone(timedelta(hours=-5))  # Hora de Ecuador (UTC-5)
 COOLDOWN_ALERTA_SEG = 6 * 3600         # 6 horas entre alertas repetidas
 DIAS_CALIBRACION = 7
-TIMEOUT_COLLAR_SEG = 120               # > 2 min sin paquetes = collar sin señal actual
+TIMEOUT_COLLAR_SEG = 45                # > 45 s (~4 ciclos del collar) sin paquetes = sin señal actual
 RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 WEBHOOK_PATH = "/webhook/" + hashlib.sha256(TELEGRAM_TOKEN.encode("utf-8")).hexdigest()[:24]
 
@@ -1017,21 +1017,10 @@ def monitor_salud_y_resumen():
                                 clave_antispam=(gw_id, f"sin_bebedero_{m['mascota_id']}"),
                             )
 
-                # 2) Resumen diario a las 20:00 hora Ecuador
-                if ahora_ec.hour == 20 and resumen_enviado_dia.get(gw_id) != hoy_str:
-                    texto = construir_reporte_estado(gw_id, titulo="🌙 *Resumen diario MiauRA*")
-                    enviar_alerta_telegram(
-                        chat_id,
-                        texto,
-                        parse_mode="Markdown",
-                        reply_markup=MARKUP_RESUMEN_DIARIO,
-                    )
-                    resumen_enviado_dia[gw_id] = hoy_str
-
         except Exception as e:
             print("Error en monitor periódico:", e)
 
-        time.sleep(1800)  # Revisa cada 30 minutos
+        time.sleep(600)  # Revisa reglas clínicas cada 10 minutos (sin enviar resúmenes no solicitados)
 
 
 # --- 4. Menú interactivo de Telegram (Botones) ---
