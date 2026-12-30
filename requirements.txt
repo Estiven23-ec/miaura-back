@@ -4,3 +4,5 @@ supabase
 python-telegram-bot
 httpx
 matplotlib
+numpy
+scikit-learn

@@ -15,9 +15,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+import numpy as np
 import paho.mqtt.client as mqtt
 from influxdb_client import InfluxDBClient, Point
 from influxdb_client.client.write_api import SYNCHRONOUS
+from sklearn.ensemble import IsolationForest
 from supabase import create_client
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest, TelegramError
@@ -51,6 +53,27 @@ TIMEOUT_COLLAR_SEG = 45                # > 45 s (~4 ciclos del collar) sin paque
 RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 WEBHOOK_PATH = "/webhook/" + hashlib.sha256(TELEGRAM_TOKEN.encode("utf-8")).hexdigest()[:24]
 
+# --- Parámetros de Isolation Forest (Detección de Enmascaramiento Clínico) ---
+VENTANA_IF_SEG = 24 * 3600             # Vector circadiano completo de 24 h (inmune a hora del día)
+PASO_IF_SEG = 4 * 3600                 # Ventana deslizante cada 4 h (~34 vectores en 7 días)
+DIAS_HISTORIAL_IF = 14                 # Ventana móvil de entrenamiento (máx. 14 días recientes)
+MIN_VENTANAS_IF = 24                   # Mínimo 24 ventanas activas + 7 días para alertas automáticas
+MIN_VENTANAS_PREVIEW_IF = 8            # Desde 8 ventanas permite previsualizar score en /ia
+BUFFER_EXCLUSION_IF_SEG = 12 * 3600    # Excluye últimas 12 h del entrenamiento (evita data leakage)
+UMBRAL_DECISION_IF = -0.020            # Umbral decision_function (< -0.020 = anomalía multivariable)
+INTERVALO_GUARDADO_IF_SEG = 1800       # Guardar serie anomalias_ia en InfluxDB cada 30 min
+
+# (clave, etiqueta, unidad, piso_std, (min_clinico, max_clinico) | None, es_conteo)
+FEATURES_IF = [
+    ("arenero_vis", "Arenero (visitas)", "/d", 0.65, (1.0, 6.0), True),
+    ("arenero_dur", "Tiempo Arenero", "s", 12.0, (10.0, 150.0), False),
+    ("comedero_vis", "Comedero", "/d", 1.25, (2.0, 20.0), True),
+    ("bebedero_vis", "Bebedero", "/d", 1.00, (1.0, 15.0), True),
+    ("cama_min", "Descanso Cama", "m", 25.0, None, True),
+    ("actividad_rms", "Actividad RMS", "g", 0.03, None, False),
+    ("srr_rpm", "Respiración SRR", " rpm", 1.25, (12.0, 32.0), False),
+]
+
 # --- Clientes de Bases de Datos ---
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 influx = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG)
@@ -63,6 +86,7 @@ ultimas_alertas = {}      # {(gw_id, clave): timestamp}
 resumen_enviado_dia = {}  # {gw_id: "YYYY-MM-DD"}
 estado_gateways = {}      # {gw_id: {"online": bool, "ultimo_ts": float}}
 mensajes_estado_gw = {}   # {gw_id: (chat_id, message_id)}
+ultimo_guardado_if = {}   # {mascota_id: timestamp}
 
 tg_app = None
 tg_loop = None
@@ -71,8 +95,11 @@ MARKUP_ACCESO_RAPIDO = {
     "inline_keyboard": [
         [
             {"text": "📊 Estado de Hoy", "callback_data": "menu_estado"},
+            {"text": "🧠 Diagnóstico IA", "callback_data": "menu_ia"},
+        ],
+        [
             {"text": "🐾 Menú Principal", "callback_data": "volver_menu"},
-        ]
+        ],
     ]
 }
 
@@ -83,7 +110,10 @@ MARKUP_RESUMEN_DIARIO = {
             {"text": "🩺 Contraste Clínico", "callback_data": "menu_contraste"},
         ],
         [
+            {"text": "🧠 IA Isolation Forest", "callback_data": "menu_ia"},
             {"text": "🔄 Actualizar", "callback_data": "menu_estado"},
+        ],
+        [
             {"text": "🐾 Menú Principal", "callback_data": "volver_menu"},
         ],
     ]
@@ -401,8 +431,28 @@ def _media_y_std(valores: list[float]) -> tuple[float | None, float | None]:
     return m, math.sqrt(var)
 
 
-def consultar_linea_base_7d(gw_id: str, mascota_id) -> dict:
+def _parsear_creado_en(creado_en: str | None) -> datetime:
+    ahora_utc = datetime.now(timezone.utc)
+    if not creado_en:
+        return ahora_utc - timedelta(days=DIAS_CALIBRACION)
+    try:
+        return datetime.fromisoformat(creado_en.replace("Z", "+00:00"))
+    except Exception:
+        return ahora_utc - timedelta(days=DIAS_CALIBRACION)
+
+
+def consultar_linea_base_7d(gw_id: str, mascota_id, creado_en: str | None = None) -> dict:
     filtro_m = f'|> filter(fn: (r) => r.mascota_id == "{mascota_id}")' if mascota_id else ""
+    ahora_utc = datetime.now(timezone.utc)
+    inicio_7d = ahora_utc - timedelta(days=7)
+    if creado_en:
+        dt_creado = _parsear_creado_en(creado_en)
+        if dt_creado > inicio_7d:
+            inicio_7d = dt_creado
+    if inicio_7d >= ahora_utc - timedelta(minutes=5):
+        inicio_7d = ahora_utc - timedelta(minutes=5)
+    start_flux = inicio_7d.strftime("%Y-%m-%dT%H:%M:%SZ")
+
     base = {
         "visitas_7d_total": {"arenero": 0, "comedero": 0, "bebedero": 0, "cama": 0},
         "visitas_diarias": {"arenero": [], "comedero": [], "bebedero": [], "cama": []},
@@ -413,7 +463,7 @@ def consultar_linea_base_7d(gw_id: str, mascota_id) -> dict:
 
     q_vis_dia = f'''
     from(bucket: "{INFLUX_BUCKET}")
-      |> range(start: -7d)
+      |> range(start: {start_flux})
       |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r._field == "visita")
       {filtro_m}
       |> group(columns: ["tipo_zona"])
@@ -421,20 +471,20 @@ def consultar_linea_base_7d(gw_id: str, mascota_id) -> dict:
     '''
     q_dur_are = f'''
     from(bucket: "{INFLUX_BUCKET}")
-      |> range(start: -7d)
+      |> range(start: {start_flux})
       |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r.tipo_zona == "arenero" and r._field == "duracion_seg")
       {filtro_m}
     '''
     q_rms_dia = f'''
     from(bucket: "{INFLUX_BUCKET}")
-      |> range(start: -7d)
+      |> range(start: {start_flux})
       |> filter(fn: (r) => r._measurement == "actividad_collar" and r.gw_id == "{gw_id}" and r._field == "actividad_rms")
       {filtro_m}
       |> aggregateWindow(every: 1d, fn: mean, createEmpty: false)
     '''
     q_srr_7d = f'''
     from(bucket: "{INFLUX_BUCKET}")
-      |> range(start: -7d)
+      |> range(start: {start_flux})
       |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}" and r._field == "srr_rpm")
       {filtro_m}
     '''
@@ -484,6 +534,531 @@ def _evaluar_contraste(hoy_val, min_clin, max_clin, media_g, std_g, unidad="") -
     return "🟢 Dentro de rango normal"
 
 
+def extraer_ventanas_if(gw_id: str, mascota_id, creado_en: str | None = None) -> tuple[list[dict], dict, int, float]:
+    """Extrae vectores circadianos de 24 h (paso 4 h) desde InfluxDB filtrando periodos apagados."""
+    ahora_utc = datetime.now(timezone.utc)
+    dt_creado = _parsear_creado_en(creado_en)
+    seg_activo = max(0.0, (ahora_utc - dt_creado).total_seconds())
+    dias_activo = int(seg_activo // 86400)
+    horas_activo = seg_activo / 3600.0
+
+    dt_inicio = max(ahora_utc - timedelta(days=DIAS_HISTORIAL_IF), dt_creado)
+    if dt_inicio >= ahora_utc - timedelta(minutes=10):
+        dt_inicio = ahora_utc - timedelta(minutes=10)
+    start_iso = dt_inicio.strftime("%Y-%m-%dT%H:%M:%SZ")
+    filtro_m = f'|> filter(fn: (r) => r.mascota_id == "{mascota_id}")' if mascota_id else ""
+
+    q_collar_1h = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: {start_iso})
+      |> filter(fn: (r) => r._measurement == "actividad_collar" and r.gw_id == "{gw_id}" and r._field == "actividad_rms")
+      {filtro_m}
+      |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)
+    '''
+    q_eventos = f'''
+    from(bucket: "{INFLUX_BUCKET}")
+      |> range(start: {start_iso})
+      |> filter(fn: (r) => r._measurement == "eventos_zona" and r.gw_id == "{gw_id}")
+      |> filter(fn: (r) => r._field == "visita" or r._field == "duracion_seg" or r._field == "srr_rpm")
+      {filtro_m}
+    '''
+
+    collar_pts: list[tuple[float, float]] = []
+    eventos_pts: list[tuple[float, str, str, float]] = []
+
+    try:
+        for table in query_api.query(q_collar_1h, org=INFLUX_ORG):
+            for r in table.records:
+                if r.get_time() and r.get_value() is not None:
+                    collar_pts.append((r.get_time().timestamp(), float(r.get_value())))
+
+        for table in query_api.query(q_eventos, org=INFLUX_ORG):
+            for r in table.records:
+                if r.get_time() and r.get_value() is not None:
+                    eventos_pts.append((
+                        r.get_time().timestamp(),
+                        str(r.values.get("tipo_zona") or ""),
+                        str(r.get_field() or ""),
+                        float(r.get_value()),
+                    ))
+    except Exception as e:
+        print("Error consultando historial para Isolation Forest:", e)
+
+    def _construir_vector_24h(t_fin: float) -> dict:
+        t_ini = t_fin - VENTANA_IF_SEG
+        rms_vals = [v for (ts, v) in collar_pts if t_ini < ts <= t_fin]
+        horas_collar = len(rms_vals)
+        act_rms = (sum(rms_vals) / horas_collar) if horas_collar > 0 else None
+
+        vis = {"arenero": 0.0, "comedero": 0.0, "bebedero": 0.0, "cama": 0.0}
+        durs_arenero: list[float] = []
+        cama_seg = 0.0
+        srr_vals: list[float] = []
+
+        for ts, zona, campo, val in eventos_pts:
+            if not (t_ini < ts <= t_fin):
+                continue
+            if campo == "visita" and zona in vis:
+                vis[zona] += val
+            elif campo == "duracion_seg" and val > 0:
+                if zona == "arenero":
+                    durs_arenero.append(val)
+                elif zona == "cama":
+                    cama_seg += val
+            elif campo == "srr_rpm" and val > 0:
+                srr_vals.append(val)
+
+        eventos_tot = vis["arenero"] + vis["comedero"] + vis["bebedero"] + (1.0 if cama_seg > 0 else 0.0)
+        return {
+            "arenero_vis": vis["arenero"],
+            "arenero_dur": (sum(durs_arenero) / len(durs_arenero)) if durs_arenero else None,
+            "comedero_vis": vis["comedero"],
+            "bebedero_vis": vis["bebedero"],
+            "cama_min": cama_seg / 60.0,
+            "actividad_rms": act_rms,
+            "srr_rpm": (sum(srr_vals) / len(srr_vals)) if srr_vals else None,
+            "horas_collar": horas_collar,
+            "eventos_totales": eventos_tot,
+            "activa": (horas_collar >= 4) or (eventos_tot >= 2),
+            "activa_reciente": (horas_collar >= 2) or (eventos_tot >= 1),
+            "t_fin": t_fin,
+        }
+
+    ahora_sec = ahora_utc.timestamp()
+    t_base_ini = max(dt_inicio.timestamp(), dt_creado.timestamp())
+    t_cursor = t_base_ini + VENTANA_IF_SEG
+    t_limite_train = ahora_sec - BUFFER_EXCLUSION_IF_SEG
+
+    ventanas_train: list[dict] = []
+    while t_cursor <= t_limite_train:
+        w = _construir_vector_24h(t_cursor)
+        if w["activa"]:
+            ventanas_train.append(w)
+        t_cursor += PASO_IF_SEG
+
+    # Filtrar artefactos extremos de pruebas manuales si sobran muestras válidas
+    ventanas_sanas = [
+        w for w in ventanas_train
+        if w["arenero_vis"] <= 12
+        and w["comedero_vis"] <= 35
+        and (w["srr_rpm"] is None or w["srr_rpm"] <= 42.0)
+    ]
+    if len(ventanas_sanas) >= MIN_VENTANAS_PREVIEW_IF:
+        ventanas_train = ventanas_sanas
+
+    ventana_actual = _construir_vector_24h(ahora_sec)
+    return ventanas_train, ventana_actual, dias_activo, horas_activo
+
+
+def ajustar_y_evaluar_if(
+    ventanas_train: list[dict],
+    ventana_actual: dict,
+    dias_activo: int,
+    horas_activo: float = 0.0,
+) -> dict:
+    """Ajusta IsolationForest multivariable sobre la rutina propia del gato y evalúa las últimas 24 h."""
+    n_win = len(ventanas_train)
+    cols_activas = []
+    if n_win > 0:
+        for feat in FEATURES_IF:
+            key, _, _, _, _, es_conteo = feat
+            if es_conteo:
+                positivos = sum(1 for w in ventanas_train if (w.get(key) or 0.0) > 0)
+                if positivos >= max(2, int(0.20 * n_win)):
+                    cols_activas.append(feat)
+            else:
+                presentes = sum(1 for w in ventanas_train if w.get(key) is not None)
+                if presentes >= max(3, int(0.30 * n_win)):
+                    cols_activas.append(feat)
+
+    listo = (dias_activo >= DIAS_CALIBRACION) and (n_win >= MIN_VENTANAS_IF) and (len(cols_activas) >= 2)
+    modelo_disponible = (n_win >= MIN_VENTANAS_PREVIEW_IF) and (len(cols_activas) >= 2)
+
+    if not modelo_disponible:
+        return {
+            "listo": False,
+            "modelo_disponible": False,
+            "actual_activa": bool(ventana_actual.get("activa_reciente", False)),
+            "dias_activo": dias_activo,
+            "horas_activo": horas_activo,
+            "n_ventanas": n_win,
+            "min_ventanas": MIN_VENTANAS_IF,
+            "cols_activas": cols_activas,
+            "anomaly_score": None,
+            "decision_score": None,
+            "es_anomalia": False,
+            "severidad": "calibrando",
+            "detalles": [],
+            "top_desvios": [],
+            "evaluar_custom": None,
+            "ventana_actual": ventana_actual,
+        }
+
+    keys = [f[0] for f in cols_activas]
+    pisos = np.array([f[3] for f in cols_activas], dtype=float)
+
+    X_raw = np.array(
+        [[np.nan if w.get(k) is None else float(w[k]) for k in keys] for w in ventanas_train],
+        dtype=float,
+    )
+    medianas = np.nanmedian(X_raw, axis=0)
+    medianas = np.where(np.isnan(medianas), 0.0, medianas)
+    X_imp = np.where(np.isnan(X_raw), medianas, X_raw)
+
+    medias = np.mean(X_imp, axis=0)
+    stds = np.std(X_imp, axis=0)
+    escala = np.maximum(stds, pisos)
+
+    X_scaled = (X_imp - medias) / escala
+    rng = np.random.default_rng(42)
+    X_reg = X_scaled + rng.normal(0.0, 0.08, size=X_scaled.shape)
+
+    clf = IsolationForest(
+        n_estimators=150,
+        contamination=0.06,
+        random_state=42,
+        n_jobs=1,
+    )
+    clf.fit(X_reg)
+
+    def _evaluar_muestra(muestra: dict) -> dict:
+        vals_usados = []
+        for j, k in enumerate(keys):
+            v = muestra.get(k)
+            vals_usados.append(float(medianas[j]) if v is None else float(v))
+        x_vec = np.array(vals_usados, dtype=float)
+        x_sc = (x_vec - medias) / escala
+
+        decision = float(clf.decision_function([x_sc])[0])
+        s_score = float(-clf.score_samples([x_sc])[0])  # Score s(x,n) in (0,1] (Liu et al. 2008)
+
+        detalles = []
+        for j, feat in enumerate(cols_activas):
+            k, etiqueta, unidad, _, rango_clin, _ = feat
+            raw_v = muestra.get(k)
+            usado_v = float(x_vec[j])
+            m_j = float(medias[j])
+            sd_j = float(stds[j])
+            z_j = float(x_sc[j])
+            pct_j = ((usado_v - m_j) / m_j * 100.0) if m_j > 1e-6 else 0.0
+            fuera_clin = False
+            if raw_v is not None and rango_clin is not None:
+                c_min, c_max = rango_clin
+                fuera_clin = (c_min is not None and raw_v < c_min) or (c_max is not None and raw_v > c_max)
+
+            detalles.append({
+                "key": k,
+                "nombre": etiqueta,
+                "unidad": unidad,
+                "hoy_val": raw_v,
+                "val_usado": usado_v,
+                "base_media": m_j,
+                "base_std": sd_j,
+                "z": z_j,
+                "pct": pct_j,
+                "fuera_clinico": fuera_clin,
+            })
+
+        z_abs = np.abs(x_sc)
+        hay_desvio = bool(np.max(z_abs) >= 2.0 or np.sum(z_abs >= 1.40) >= 2)
+        es_anom = bool((decision < UMBRAL_DECISION_IF) and hay_desvio)
+        fuera_clin_any = any(d["fuera_clinico"] for d in detalles)
+        top_desvios = sorted(
+            [d for d in detalles if d["hoy_val"] is not None and abs(d["z"]) >= 1.30],
+            key=lambda item: abs(item["z"]),
+            reverse=True,
+        )
+        return {
+            "anomaly_score": s_score,
+            "decision_score": decision,
+            "es_anomalia": es_anom,
+            "alguno_fuera_clinico": fuera_clin_any,
+            "detalles": detalles,
+            "top_desvios": top_desvios,
+        }
+
+    eval_hoy = _evaluar_muestra(ventana_actual)
+    actual_activa = bool(ventana_actual.get("activa_reciente", False))
+
+    if not actual_activa:
+        es_anom_final = False
+        severidad = "sin_senal_24h"
+    elif not listo:
+        es_anom_final = eval_hoy["es_anomalia"]
+        severidad = "calibrando_preview"
+    elif eval_hoy["es_anomalia"]:
+        es_anom_final = True
+        severidad = "severa" if eval_hoy["alguno_fuera_clinico"] else "enmascaramiento"
+    else:
+        es_anom_final = False
+        severidad = "normal"
+
+    return {
+        "listo": listo,
+        "modelo_disponible": True,
+        "actual_activa": actual_activa,
+        "dias_activo": dias_activo,
+        "horas_activo": horas_activo,
+        "n_ventanas": n_win,
+        "min_ventanas": MIN_VENTANAS_IF,
+        "cols_activas": cols_activas,
+        "anomaly_score": eval_hoy["anomaly_score"],
+        "decision_score": eval_hoy["decision_score"],
+        "es_anomalia": es_anom_final,
+        "severidad": severidad,
+        "detalles": eval_hoy["detalles"],
+        "top_desvios": eval_hoy["top_desvios"],
+        "evaluar_custom": _evaluar_muestra,
+        "ventana_actual": ventana_actual,
+    }
+
+
+def evaluar_isolation_forest_mascota(gw_id: str, mascota: dict) -> dict:
+    ventanas_train, ventana_actual, dias_act, horas_act = extraer_ventanas_if(
+        gw_id, mascota["mascota_id"], mascota.get("creado_en")
+    )
+    return ajustar_y_evaluar_if(ventanas_train, ventana_actual, dias_act, horas_act)
+
+
+def guardar_resultado_if_influx(gw_id: str, mascota: dict, res_if: dict):
+    if not res_if.get("listo") or not res_if.get("actual_activa"):
+        return
+    if res_if.get("anomaly_score") is None or res_if.get("decision_score") is None:
+        return
+
+    m_id = mascota["mascota_id"]
+    ahora = time.time()
+    if ahora - ultimo_guardado_if.get(m_id, 0) < INTERVALO_GUARDADO_IF_SEG:
+        return
+
+    try:
+        punto = (
+            Point("anomalias_ia")
+            .tag("gw_id", gw_id)
+            .tag("mascota_id", str(m_id))
+            .tag("tag_id", str(mascota.get("tag_id") or "sin_tag"))
+            .field("anomaly_score", round(float(res_if["anomaly_score"]), 4))
+            .field("decision_score", round(float(res_if["decision_score"]), 4))
+            .field("es_anomalia", 1 if res_if["es_anomalia"] else 0)
+            .field("n_ventanas", int(res_if["n_ventanas"]))
+            .field("n_features", int(len(res_if["cols_activas"])))
+        )
+        write_api.write(bucket=INFLUX_BUCKET, org=INFLUX_ORG, record=punto)
+        ultimo_guardado_if[m_id] = ahora
+    except Exception as e:
+        print("Error guardando anomalias_ia en InfluxDB:", e)
+
+
+def _formatear_valor_if(key: str, val: float | None, unidad: str) -> str:
+    if val is None:
+        return "--"
+    if key == "actividad_rms":
+        return f"{val:.2f} {unidad.strip()}"
+    if key == "srr_rpm":
+        return f"{val:.1f}{unidad}"
+    if key in ("arenero_dur", "cama_min"):
+        return f"{val:.0f}{unidad}"
+    return f"{val:.1f}{unidad}"
+
+
+def resumen_corto_if(res_if: dict) -> str:
+    sev = res_if.get("severidad")
+    s_val = res_if.get("anomaly_score")
+    n_w = res_if.get("n_ventanas", 0)
+    min_w = res_if.get("min_ventanas", MIN_VENTANAS_IF)
+    d_act = min(DIAS_CALIBRACION, res_if.get("dias_activo", 0) + 1)
+
+    if sev == "calibrando":
+        return f"⏳ Aprendiendo rutina (`día {d_act}/{DIAS_CALIBRACION}` · `{n_w}/{min_w}` ventanas)"
+    if sev == "calibrando_preview":
+        return f"⏳ Pre-calibrado (`{n_w}/{min_w}` ventanas · score `{s_val:.2f}`)"
+    if sev == "sin_senal_24h":
+        return "⚪ En espera de telemetría activa en las últimas 24 h"
+    if sev == "enmascaramiento":
+        return f"🟡 *Anomalía temprana — posible enmascaramiento* (score `{s_val:.2f}`)"
+    if sev == "severa":
+        return f"🔴 *Anomalía multivariable severa* (score `{s_val:.2f}`)"
+    return f"🟢 Rutina multivariable normal (score `{s_val:.2f}`)"
+
+
+def construir_reporte_ia(gw_id: str) -> str:
+    mascotas = (
+        supabase.table("mascotas_tags")
+        .select("mascota_id, nombre_gato, tag_id, creado_en")
+        .eq("gw_id", gw_id)
+        .eq("estado", "activo")
+        .execute()
+    ).data or []
+
+    if not mascotas:
+        return (
+            "🧠 *Diagnóstico IA — Isolation Forest*\n"
+            "Registra primero una mascota en el menú principal para entrenar su bosque de aislamiento individual."
+        )
+
+    hora_ec = datetime.now(TZ_EC).strftime("%H:%M")
+    lineas = [
+        "🧠 *Diagnóstico IA — Isolation Forest Multivariable*",
+        f"📡 Gateway `{gw_id}` · Actualizado `{hora_ec}`",
+    ]
+
+    for m in mascotas:
+        nombre = esc_md(m["nombre_gato"])
+        tag = m["tag_id"]
+        res_if = evaluar_isolation_forest_mascota(gw_id, m)
+        n_w = res_if["n_ventanas"]
+        min_w = res_if["min_ventanas"]
+        n_dim = len(res_if["cols_activas"])
+        dias_cal = min(DIAS_CALIBRACION, res_if["dias_activo"] + 1)
+
+        lineas.append(f"\n🐱 *{nombre}* (`{tag}`)")
+
+        if not res_if["modelo_disponible"]:
+            faltan_d = max(0, DIAS_CALIBRACION - res_if["dias_activo"])
+            lineas.append(f"• *Estado del modelo:* ⏳ Recolectando línea base real (`Día {dias_cal}/{DIAS_CALIBRACION}`)")
+            lineas.append(f"• *Muestras circadianas válidas:* `{n_w} / {min_w}` (ventanas de `24 h` cada `4 h`)")
+            lineas.append(f"• *Sensores activos detectados:* `{n_dim} / {len(FEATURES_IF)}` variables")
+            lineas.append(
+                f"• _Las alertas automáticas de Isolation Forest se activarán al completar `{DIAS_CALIBRACION} días` "
+                f"y `{min_w}` ventanas con dispositivos encendidos (faltan ~{faltan_d} d)._"
+            )
+            continue
+
+        s_val = res_if["anomaly_score"]
+        dec_val = res_if["decision_score"]
+        fase_txt = (
+            f"🛡️ Activo (`150` árboles · `{n_w}` muestras · `{n_dim}D`)"
+            if res_if["listo"]
+            else f"⏳ Pre-vista en calibración (`Día {dias_cal}/{DIAS_CALIBRACION}` · `{n_w}/{min_w}` muestras · `{n_dim}D`)"
+        )
+        lineas.append(f"• *Modelo:* {fase_txt}")
+        lineas.append(
+            f"• *Score IF `s(x)`:* `{s_val:.3f}` _(normal < 0.55)_ · *Decisión:* `{dec_val:+.3f}`"
+        )
+        lineas.append(f"• *Veredicto:* {resumen_corto_if(res_if)}")
+
+        lineas.append("• *Vector 24 h vs. Centroide aprendido:*")
+        for d in res_if["detalles"]:
+            txt_base = _formatear_valor_if(d["key"], d["base_media"], d["unidad"])
+            txt_hoy = _formatear_valor_if(d["key"], d["hoy_val"], d["unidad"])
+            if d["hoy_val"] is None:
+                est_f = "⚪ sin lectura"
+            elif abs(d["z"]) >= 2.0:
+                signo = "+" if d["pct"] >= 0 else ""
+                est_f = f"🔸 `{signo}{d['pct']:.0f}%` (`{d['z']:+.1f}σ`)"
+            elif abs(d["z"]) >= 1.35:
+                signo = "+" if d["pct"] >= 0 else ""
+                est_f = f"▫️ `{signo}{d['pct']:.0f}%` (`{d['z']:+.1f}σ`)"
+            else:
+                est_f = "🟢 estable"
+            lineas.append(f"  ◦ {d['nombre']}: Base `{txt_base}` | Hoy `{txt_hoy}` → {est_f}")
+
+        if res_if["top_desvios"]:
+            resumen_top = ", ".join(
+                f"{d['nombre']} (`{d['z']:+.1f}σ`)" for d in res_if["top_desvios"][:3]
+            )
+            lineas.append(f"• *Variables con mayor peso de aislamiento:* {resumen_top}")
+
+    lineas.append(
+        "\n_💡 Si acabas de instalar todos los equipos para iniciar tus mediciones reales, "
+        "usa «🎯 Reiniciar Calibración 7d» para descartar pruebas previas de escritorio._"
+    )
+    return "\n".join(lineas)
+
+
+def construir_simulacion_enmascaramiento(gw_id: str) -> str:
+    """Evalúa vectores clínicos de literatura en memoria SIN escribir datos falsos en InfluxDB."""
+    mascotas = (
+        supabase.table("mascotas_tags")
+        .select("mascota_id, nombre_gato, tag_id, creado_en")
+        .eq("gw_id", gw_id)
+        .eq("estado", "activo")
+        .execute()
+    ).data or []
+
+    mascota = mascotas[0] if mascotas else None
+    res_real = evaluar_isolation_forest_mascota(gw_id, mascota) if mascota else None
+
+    usando_base_propia = bool(res_real and res_real.get("modelo_disponible") and len(res_real["cols_activas"]) >= 4)
+    if usando_base_propia:
+        nombre_ref = esc_md(mascota["nombre_gato"])
+        origen_txt = f"Bosque real entrenado de *{nombre_ref}* (`{res_real['n_ventanas']}` ventanas de InfluxDB)"
+        base_map = {d["key"]: d["base_media"] for d in res_real["detalles"]}
+        eval_fn = res_real["evaluar_custom"]
+    else:
+        rng = np.random.default_rng(42)
+        sinteticas = [
+            {
+                "arenero_vis": float(rng.choice([2, 3, 3, 3, 4])),
+                "arenero_dur": float(rng.normal(48, 8)),
+                "comedero_vis": float(rng.choice([8, 9, 10, 10, 11, 12])),
+                "bebedero_vis": float(rng.choice([4, 5, 5, 6, 7])),
+                "cama_min": float(rng.normal(420, 35)),
+                "actividad_rms": float(rng.normal(0.24, 0.025)),
+                "srr_rpm": float(rng.normal(20.2, 1.1)),
+            }
+            for _ in range(34)
+        ]
+        res_demo = ajustar_y_evaluar_if(sinteticas, sinteticas[0], DIAS_CALIBRACION, 168.0)
+        origen_txt = "Bosque de referencia (`34` ventanas sanas — se usará la base propia al reunir ≥8 ventanas reales)"
+        base_map = {d["key"]: d["base_media"] for d in res_demo["detalles"]}
+        eval_fn = res_demo["evaluar_custom"]
+
+    v_sano = {
+        "arenero_vis": round(base_map.get("arenero_vis", 3.0)),
+        "arenero_dur": base_map.get("arenero_dur", 48.0),
+        "comedero_vis": round(base_map.get("comedero_vis", 10.0)),
+        "bebedero_vis": round(base_map.get("bebedero_vis", 5.0)),
+        "cama_min": base_map.get("cama_min", 420.0),
+        "actividad_rms": base_map.get("actividad_rms", 0.23),
+        "srr_rpm": base_map.get("srr_rpm", 20.2),
+    }
+    # Caso A: Enmascaramiento urinario subclínico (5 visitas <=6, 98 s <120 s, comedero -48%, RMS -40%)
+    v_flutd = {
+        "arenero_vis": min(5.0, round(base_map.get("arenero_vis", 3.0) + 2.0)),
+        "arenero_dur": min(110.0, max(88.0, base_map.get("arenero_dur", 48.0) * 1.95)),
+        "comedero_vis": max(4.0, round(base_map.get("comedero_vis", 10.0) * 0.50)),
+        "bebedero_vis": max(3.0, round(base_map.get("bebedero_vis", 5.0) * 0.60)),
+        "cama_min": base_map.get("cama_min", 420.0) * 1.24,
+        "actividad_rms": base_map.get("actividad_rms", 0.23) * 0.58,
+        "srr_rpm": min(27.0, max(24.5, base_map.get("srr_rpm", 20.2) + 5.5)),
+    }
+    # Caso B: Taquipnea subclínica + letargo (SRR 27.8 rpm < 30 rpm límite clínico, comida -45%, RMS -45%)
+    v_srr = {
+        "arenero_vis": round(base_map.get("arenero_vis", 3.0)),
+        "arenero_dur": base_map.get("arenero_dur", 48.0),
+        "comedero_vis": max(4.0, round(base_map.get("comedero_vis", 10.0) * 0.52)),
+        "bebedero_vis": max(3.0, round(base_map.get("bebedero_vis", 5.0) * 0.75)),
+        "cama_min": base_map.get("cama_min", 420.0) * 1.30,
+        "actividad_rms": base_map.get("actividad_rms", 0.23) * 0.55,
+        "srr_rpm": min(28.2, max(26.5, base_map.get("srr_rpm", 20.2) + 7.2)),
+    }
+
+    r_sano = eval_fn(v_sano)
+    r_flutd = eval_fn(v_flutd)
+    r_srr = eval_fn(v_srr)
+
+    def _badge(r: dict) -> str:
+        return "🟡 *ANOMALÍA DETECTADA*" if r["es_anomalia"] else "🟢 Normal"
+
+    lineas = [
+        "🧪 *Validación de Enmascaramiento Clínico (Solo lectura)*",
+        f"• *Fuente del modelo:* {origen_txt}",
+        "_No escribe ningún dato falso en InfluxDB ni altera el historial real._\n",
+        "1️⃣ *Control sano (rutina habitual)*",
+        f"• Reglas fijas: 🟢 No dispara · *Isolation Forest:* {_badge(r_sano)} (`s={r_sano['anomaly_score']:.3f}`, `dec={r_sano['decision_score']:+.3f}`)\n",
+        "2️⃣ *Cistitis / FLUTD incipiente (enmascarado)*",
+        f"• Vector: Arenero `{v_flutd['arenero_vis']:.0f}/d` (`{v_flutd['arenero_dur']:.0f}s`), Comedero `{v_flutd['comedero_vis']:.0f}/d`, RMS `{v_flutd['actividad_rms']:.2f}g`",
+        "• Reglas clínicas fijas (`≥7/d` o `>180s`): 🟢 *No dispara (parece sano)*",
+        f"• *Isolation Forest:* {_badge(r_flutd)} (`s={r_flutd['anomaly_score']:.3f}`, `dec={r_flutd['decision_score']:+.3f}`)\n",
+        "3️⃣ *Taquipnea subclínica + letargo leve (enmascarado)*",
+        f"• Vector: SRR `{v_srr['srr_rpm']:.1f} rpm` (`<30 rpm`), Comedero `{v_srr['comedero_vis']:.0f}/d`, RMS `{v_srr['actividad_rms']:.2f}g`",
+        "• Regla fija SRR (`≥35 rpm`): 🟢 *No dispara (parece sano)*",
+        f"• *Isolation Forest:* {_badge(r_srr)} (`s={r_srr['anomaly_score']:.3f}`, `dec={r_srr['decision_score']:+.3f}`)",
+    ]
+    return "\n".join(lineas)
+
+
 def construir_contraste_clinico(gw_id: str) -> str:
     mascotas = (
         supabase.table("mascotas_tags")
@@ -505,7 +1080,8 @@ def construir_contraste_clinico(gw_id: str) -> str:
         m_id = m["mascota_id"]
         nombre = esc_md(m["nombre_gato"])
         zonas, dur_m, _, act_hoy, _, _, srr_hoy = consultar_resumen_24h(gw_id, m_id)
-        base = consultar_linea_base_7d(gw_id, m_id)
+        base = consultar_linea_base_7d(gw_id, m_id, m.get("creado_en"))
+        res_if = evaluar_isolation_forest_mascota(gw_id, m)
 
         are_m, are_sd = _media_y_std(base["visitas_diarias"]["arenero"])
         dur_m7, dur_sd7 = _media_y_std(base["dur_arenero"])
@@ -559,6 +1135,9 @@ def construir_contraste_clinico(gw_id: str) -> str:
         est_rms = _evaluar_contraste(round(act_hoy, 2) if act_hoy is not None else None, None, None, rms_m, rms_sd, " g")
         lineas.append(f"• *Actividad RMS:* Propia del gato | Base {txt_base_rms} | Hoy {txt_hoy_rms} → {est_rms}")
 
+        # 7. Nivel 3: Isolation Forest Multivariable
+        lineas.append(f"• *IA Multivariable (Isolation Forest):* {resumen_corto_if(res_if)}")
+
     lineas.append("\n_🟢 Normal | 🟡 Cambio sutil en su rutina (enmascaramiento) | 🔴 Supera umbral clínico_")
     return "\n".join(lineas)
 
@@ -566,7 +1145,7 @@ def construir_contraste_clinico(gw_id: str) -> str:
 def generar_grafica_24h(gw_id: str) -> tuple[io.BytesIO, str]:
     mascotas = (
         supabase.table("mascotas_tags")
-        .select("mascota_id, nombre_gato, tag_id")
+        .select("mascota_id, nombre_gato, tag_id, creado_en")
         .eq("gw_id", gw_id)
         .eq("estado", "activo")
         .execute()
@@ -692,11 +1271,16 @@ def generar_grafica_24h(gw_id: str) -> tuple[io.BytesIO, str]:
 
     act_str = f"`{act_media:.2f} g`" if act_media is not None else "`sin datos`"
     srr_str = f" · SRR `{srr_media:.1f} rpm`" if srr_media is not None else ""
+    if_linea = ""
+    if mascota_obj:
+        res_if_graf = evaluar_isolation_forest_mascota(gw_id, mascota_obj)
+        if_linea = f"\n• IA Isolation Forest: {resumen_corto_if(res_if_graf)}"
     caption = (
         f"📈 *Resumen Visual 24 h — {esc_md(titulo_gato)}*\n"
         f"• Actividad media: {act_str}{srr_str}\n"
         f"• Arenero `{zonas['arenero']}` · Comedero `{zonas['comedero']}` · "
         f"Bebedero `{zonas['bebedero']}` · Cama `{zonas['cama']}`"
+        f"{if_linea}"
     )
     return buf, caption
 
@@ -767,6 +1351,8 @@ def construir_reporte_estado(gw_id: str, titulo: str = "📊 *Estado de Hoy (24 
                     formatear_chip_zona("🛏️", "Cama", zonas["cama"], dur_media["cama"], dur_total["cama"], es_cama=True),
                 ])
             )
+            res_if_est = evaluar_isolation_forest_mascota(gw_id, m)
+            lineas.append(f"• IA Isolation Forest: {resumen_corto_if(res_if_est)}")
     else:
         zonas, dur_media, dur_total, act_media, pico_max, ultimo, srr_media = consultar_resumen_24h(gw_id)
         lineas.append("\n_No tienes gatos registrados todavía (usa «Registrar Gato»)._")
@@ -960,15 +1546,15 @@ def monitor_salud_y_resumen():
 
                 mascotas = (
                     supabase.table("mascotas_tags")
-                    .select("mascota_id, nombre_gato, creado_en")
+                    .select("mascota_id, nombre_gato, tag_id, creado_en")
                     .eq("gw_id", gw_id)
                     .eq("estado", "activo")
                     .execute()
                 ).data or []
 
-                # 1) Reglas de salud (solo si pasaron los 7 días de calibración)
+                # 1) Reglas de salud + Isolation Forest (solo si pasaron los 7 días de calibración)
                 for m in mascotas:
-                    creado = datetime.fromisoformat(m["creado_en"].replace("Z", "+00:00"))
+                    creado = _parsear_creado_en(m.get("creado_en"))
                     dias_activo = (datetime.now(timezone.utc) - creado).days
                     if dias_activo < DIAS_CALIBRACION:
                         continue
@@ -993,10 +1579,10 @@ def monitor_salud_y_resumen():
                             clave_antispam=(gw_id, f"srr_alto_{m['mascota_id']}"),
                         )
 
-                    # Alertas de ausencia 24 h (solo si el Gateway está online y esa estación ya tuvo uso en los últimos 7 días)
+                    # Alertas de ausencia 24 h + Detección multivariable Isolation Forest (con sistema activo)
                     gw_vivo = estado_gateways.get(gw_id, {}).get("online", False)
                     if gw_vivo:
-                        base_7d = consultar_linea_base_7d(gw_id, m["mascota_id"])
+                        base_7d = consultar_linea_base_7d(gw_id, m["mascota_id"], m.get("creado_en"))
                         tot_7d = base_7d["visitas_7d_total"]
                         if tot_7d["arenero"] >= 3 and zonas["arenero"] == 0:
                             enviar_alerta_telegram(
@@ -1017,6 +1603,33 @@ def monitor_salud_y_resumen():
                                 clave_antispam=(gw_id, f"sin_bebedero_{m['mascota_id']}"),
                             )
 
+                        # 2) Evaluación multivariable Isolation Forest + persistencia en InfluxDB
+                        res_if = evaluar_isolation_forest_mascota(gw_id, m)
+                        guardar_resultado_if_influx(gw_id, m, res_if)
+                        if res_if["listo"] and res_if["actual_activa"] and res_if["es_anomalia"]:
+                            cambios_txt = ""
+                            if res_if["top_desvios"]:
+                                partes_c = []
+                                for d in res_if["top_desvios"][:3]:
+                                    signo = "+" if d["pct"] >= 0 else ""
+                                    val_h = _formatear_valor_if(d["key"], d["hoy_val"], d["unidad"])
+                                    val_b = _formatear_valor_if(d["key"], d["base_media"], d["unidad"])
+                                    partes_c.append(f"{d['nombre']}: {val_h} vs base {val_b} ({signo}{d['pct']:.0f}%)")
+                                cambios_txt = " Cambios principales: " + "; ".join(partes_c) + "."
+
+                            encabezado_if = (
+                                f"🧠 Alerta temprana IA — posible enmascaramiento clínico ({m['nombre_gato']}):"
+                                if res_if["severidad"] == "enmascaramiento"
+                                else f"🧠 Alerta multivariable IA ({m['nombre_gato']}):"
+                            )
+                            enviar_alerta_telegram(
+                                chat_id,
+                                f"{encabezado_if} Isolation Forest detectó un patrón conjunto atípico en las últimas 24 h "
+                                f"(score s={res_if['anomaly_score']:.2f}, decisión={res_if['decision_score']:+.2f})."
+                                f"{cambios_txt} Revisa /ia y /contraste.",
+                                clave_antispam=(gw_id, f"if_anomalia_{m['mascota_id']}"),
+                            )
+
         except Exception as e:
             print("Error en monitor periódico:", e)
 
@@ -1028,6 +1641,10 @@ def teclado_principal():
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("📊 Estado de Hoy", callback_data="menu_estado"),
+            InlineKeyboardButton("🧠 IA Isolation Forest", callback_data="menu_ia"),
+        ],
+        [
+            InlineKeyboardButton("🩺 Contraste Clínico", callback_data="menu_contraste"),
             InlineKeyboardButton("📋 Mis Gatos", callback_data="menu_mis_gatos"),
         ],
         [
@@ -1045,19 +1662,39 @@ def teclado_estado():
             InlineKeyboardButton("🩺 Contraste Clínico", callback_data="menu_contraste"),
         ],
         [
+            InlineKeyboardButton("🧠 IA Isolation Forest", callback_data="menu_ia"),
             InlineKeyboardButton("🔄 Actualizar", callback_data="menu_estado"),
+        ],
+        [
             InlineKeyboardButton("⬅️ Menú", callback_data="volver_menu"),
         ],
+    ])
+
+
+def teclado_ia():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🧪 Simular Enmascaramiento", callback_data="menu_simular_ia"),
+            InlineKeyboardButton("🔄 Actualizar IA", callback_data="menu_ia"),
+        ],
+        [
+            InlineKeyboardButton("🎯 Reiniciar Calibración 7d", callback_data="menu_recalibrar"),
+            InlineKeyboardButton("🩺 Contraste", callback_data="menu_contraste"),
+        ],
+        [InlineKeyboardButton("⬅️ Volver al menú", callback_data="volver_menu")],
     ])
 
 
 def teclado_contraste():
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("📊 Estado 24 h", callback_data="menu_estado"),
+            InlineKeyboardButton("🧠 IA Isolation Forest", callback_data="menu_ia"),
             InlineKeyboardButton("📈 Gráfica 24 h", callback_data="menu_grafica"),
         ],
-        [InlineKeyboardButton("⬅️ Volver al menú", callback_data="volver_menu")],
+        [
+            InlineKeyboardButton("📊 Estado 24 h", callback_data="menu_estado"),
+            InlineKeyboardButton("⬅️ Menú", callback_data="volver_menu"),
+        ],
     ])
 
 
@@ -1120,6 +1757,17 @@ async def cmd_contraste(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(texto, parse_mode="Markdown", reply_markup=teclado_contraste())
 
 
+async def cmd_ia(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    estado_usuario.pop(chat_id, None)
+    gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+    if not gws.data:
+        await update.message.reply_text("Primero vincula un gateway:", reply_markup=teclado_principal())
+        return
+    texto = construir_reporte_ia(gws.data[0]["gw_id"])
+    await update.message.reply_text(texto, parse_mode="Markdown", reply_markup=teclado_ia())
+
+
 async def cmd_grafica(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     estado_usuario.pop(chat_id, None)
@@ -1175,8 +1823,9 @@ async def configurar_comandos_bot(application):
         await application.bot.set_my_commands([
             BotCommand("menu", "🐾 Menú principal (registrar gato o gateway)"),
             BotCommand("estado", "📊 Estado de hoy (24 h)"),
-            BotCommand("grafica", "📈 Gráfica visual de 24 h"),
+            BotCommand("ia", "🧠 Diagnóstico IA (Isolation Forest)"),
             BotCommand("contraste", "🩺 Literatura vs. rutina de mi gato"),
+            BotCommand("grafica", "📈 Gráfica visual de 24 h"),
             BotCommand("gatos", "📋 Mis gateways y gatos"),
         ])
     except Exception as e:
@@ -1257,6 +1906,86 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gw_id = gws.data[0]["gw_id"]
         texto = construir_contraste_clinico(gw_id)
         await editar_o_enviar(query, texto, reply_markup=teclado_contraste())
+
+    elif data == "menu_ia":
+        gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+        if not gws.data:
+            await editar_o_enviar(query, "Primero vincula un gateway.", reply_markup=teclado_principal())
+            return
+        gw_id = gws.data[0]["gw_id"]
+        texto = construir_reporte_ia(gw_id)
+        await editar_o_enviar(query, texto, reply_markup=teclado_ia())
+
+    elif data == "menu_simular_ia":
+        gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+        if not gws.data:
+            await editar_o_enviar(query, "Primero vincula un gateway.", reply_markup=teclado_principal())
+            return
+        gw_id = gws.data[0]["gw_id"]
+        texto = construir_simulacion_enmascaramiento(gw_id)
+        botones_sim = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🧠 Volver a Diagnóstico IA", callback_data="menu_ia")],
+            [InlineKeyboardButton("⬅️ Menú Principal", callback_data="volver_menu")],
+        ])
+        await editar_o_enviar(query, texto, reply_markup=botones_sim)
+
+    elif data == "menu_recalibrar":
+        gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
+        if not gws.data:
+            await editar_o_enviar(query, "No tienes gateways vinculados.", reply_markup=teclado_principal())
+            return
+        gw_ids = [g["gw_id"] for g in gws.data]
+        mascotas = (
+            supabase.table("mascotas_tags")
+            .select("mascota_id, nombre_gato, tag_id")
+            .in_("gw_id", gw_ids)
+            .eq("estado", "activo")
+            .execute()
+        )
+        if not mascotas.data:
+            await editar_o_enviar(query, "No tienes mascotas activas para calibrar.", reply_markup=teclado_ia())
+            return
+        botones = [
+            [InlineKeyboardButton(
+                f"🎯 Iniciar 7d reales: {m['nombre_gato']} ({m['tag_id']})",
+                callback_data=f"confirmar_recalibrar:{m['mascota_id']}",
+            )]
+            for m in mascotas.data
+        ]
+        botones.append([InlineKeyboardButton("❌ Cancelar", callback_data="menu_ia")])
+        await editar_o_enviar(
+            query,
+            "🎯 *Reiniciar Calibración de 7 Días (Mediciones Reales)*\n"
+            "Selecciona la mascota cuya ventana de aprendizaje deseas iniciar desde hoy "
+            "(descarta pruebas previas de escritorio sin borrar el collar ni el historial en InfluxDB):",
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
+
+    elif data.startswith("confirmar_recalibrar:"):
+        m_id = int(data.split(":")[1])
+        botones = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Sí, iniciar Día 1/7 desde ahora", callback_data=f"ejecutar_recalibrar:{m_id}")],
+            [InlineKeyboardButton("❌ Cancelar", callback_data="menu_ia")],
+        ])
+        await editar_o_enviar(
+            query,
+            "¿Confirmas fijar *ahora mismo* como inicio del período de calibración real (`Día 1/7`) "
+            "para Isolation Forest y Contraste Clínico?",
+            reply_markup=botones,
+        )
+
+    elif data.startswith("ejecutar_recalibrar:"):
+        m_id = int(data.split(":")[1])
+        ahora_iso = datetime.now(timezone.utc).isoformat()
+        supabase.table("mascotas_tags").update({"creado_en": ahora_iso}).eq("mascota_id", m_id).execute()
+        ultimo_guardado_if.pop(m_id, None)
+        await editar_o_enviar(
+            query,
+            "✅ *¡Calibración real iniciada (`Día 1/7`)!*\n"
+            "A partir de este momento MiauRA recolectará las ventanas circadianas reales con todos tus dispositivos "
+            "instalados para entrenar el bosque de aislamiento limpio.",
+            reply_markup=teclado_ia(),
+        )
 
     elif data == "menu_grafica":
         gws = supabase.table("gateways_usuarios").select("gw_id").eq("chat_id", chat_id).execute()
@@ -1380,6 +2109,7 @@ def construir_aplicacion_telegram():
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).post_init(configurar_comandos_bot).build()
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
     app.add_handler(CommandHandler("estado", cmd_estado))
+    app.add_handler(CommandHandler("ia", cmd_ia))
     app.add_handler(CommandHandler("grafica", cmd_grafica))
     app.add_handler(CommandHandler("contraste", cmd_contraste))
     app.add_handler(CommandHandler("gatos", cmd_gatos))
